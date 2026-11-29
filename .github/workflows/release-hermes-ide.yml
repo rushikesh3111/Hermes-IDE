@@ -68,7 +68,7 @@ jobs:
           rm -rf "$STAGE"
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hermes-ide-linux
           path: release-artifacts/*
@@ -109,7 +109,7 @@ jobs:
           Get-ChildItem -Path .build\win32-x64 -Recurse -Filter *.exe | Select-Object -First 1 | Copy-Item -Destination release-artifacts\Hermes-IDE-win32-x64-Setup.exe
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hermes-ide-windows
           path: release-artifacts/*
@@ -152,7 +152,7 @@ jobs:
           ditto -c -k --keepParent "$APP_PATH" "release-artifacts/Hermes-IDE-darwin-${{ matrix.arch }}.zip"
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hermes-ide-macos-${{ matrix.arch }}
           path: release-artifacts/*
