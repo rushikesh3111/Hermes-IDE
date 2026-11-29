@@ -1,0 +1,361 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { Emitter, Event } from '../../../base/common/event.js';
+import { Disposable } from '../../../base/common/lifecycle.js';
+import { ILogService } from '../../log/common/log.js';
+import { HermesModelEngine, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesGatewayEventMsg } from '../common/hermesBridge.js';
+import { IBridgeAdapter } from './adapters/bridgeAdapter.js';
+import { KiloAdapter } from './adapters/kiloAdapter.js';
+import { OpenCodeAdapter } from './adapters/openCodeAdapter.js';
+import { HermesBridgeServer } from './hermesBridgeServer.js';
+
+export class HermesBridgeMainService extends Disposable implements IHermesBridgeService {
+	readonly _serviceBrand: undefined;
+
+	private readonly _adapters: Record<HermesModelEngine, IBridgeAdapter> = {
+		primary: new KiloAdapter(),
+		secondary: new OpenCodeAdapter(),
+	};
+
+	private _engine: HermesModelEngine = 'secondary';
+	private _apiKey: string | undefined;
+	private _freeOnly: boolean = true;
+	private _preferredPort: number = 8083;
+	private _bindHost: string = '127.0.0.1';
+	private _models: IHermesBridgeModel[] = [];
+	private readonly _modelToEngine = new Map<string, HermesModelEngine>();
+	private _startPromise: Promise<string> | undefined;
+
+	private readonly _onDidModelsChange = this._register(new Emitter<readonly IHermesBridgeModel[]>());
+	readonly onDidModelsChange: Event<readonly IHermesBridgeModel[]> = this._onDidModelsChange.event;
+
+	private readonly _onDidProviderError = this._register(new Emitter<IHermesBridgeError>());
+	readonly onDidProviderError: Event<IHermesBridgeError> = this._onDidProviderError.event;
+
+	private readonly _onDidGatewayEvent = this._register(new Emitter<IHermesGatewayEventMsg>());
+	readonly onDidGatewayEvent: Event<IHermesGatewayEventMsg> = this._onDidGatewayEvent.event;
+
+	private readonly _onDidGatewayClose = this._register(new Emitter<string | undefined>());
+	readonly onDidGatewayClose: Event<string | undefined> = this._onDidGatewayClose.event;
+
+	private _gwWs: WebSocket | undefined;
+	private _gwNextId = 1;
+	private readonly _gwPending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+	private readonly _server: HermesBridgeServer;
+
+	constructor(
+		@ILogService private readonly logService: ILogService,
+	) {
+		super();
+
+		this._server = this._register(new HermesBridgeServer(
+			modelId => {
+				const mapped = modelId ? this._modelToEngine.get(modelId) : undefined;
+				return this._adapters[mapped ?? this._engine];
+			},
+			() => this._apiKey,
+			() => this.filteredModels(),
+			err => this._onDidProviderError.fire(err),
+		));
+
+		this.ensureStarted().catch(err => {
+			this.logService.warn('[hermes-bridge] Failed to start bridge server:', err);
+		});
+		this.listModels(true).catch(err => {
+			this.logService.info('[hermes-bridge] Initial model list fetch failed:', err instanceof Error ? err.message : String(err));
+		});
+	}
+
+	private ensureStarted(): Promise<string> {
+		if (!this._startPromise) {
+			this._startPromise = this._server.start(this._preferredPort, this._bindHost).then(url => {
+				this.logService.info(`[hermes-bridge] Listening on ${url} (bind=${this._bindHost})`);
+				return url;
+			});
+		}
+		return this._startPromise;
+	}
+
+	async getBridgeUrl(): Promise<string> {
+		return this.ensureStarted();
+	}
+
+	async getEngine(): Promise<HermesModelEngine> {
+		return this._engine;
+	}
+
+	async listModels(forceRefresh = false): Promise<readonly IHermesBridgeModel[]> {
+		if (this._models.length === 0 || forceRefresh) {
+			const order: HermesModelEngine[] = this._engine === 'secondary' ? ['secondary', 'primary'] : ['primary', 'secondary'];
+			const combined: IHermesBridgeModel[] = [];
+			const seen = new Set<string>();
+			this._modelToEngine.clear();
+
+			const results = await Promise.allSettled(order.map(async engine => ({
+				engine,
+				models: await this._adapters[engine].listModels(this._apiKey),
+			})));
+
+			for (const res of results) {
+				if (res.status === 'fulfilled') {
+					for (const model of res.value.models) {
+						if (!seen.has(model.id)) {
+							seen.add(model.id);
+							this._modelToEngine.set(model.id, res.value.engine);
+							combined.push(model);
+						}
+					}
+				} else {
+					const message = res.reason instanceof Error ? res.reason.message : String(res.reason);
+					this.logService.warn('[hermes-bridge] Failed to refresh models from an engine:', message);
+				}
+			}
+
+			if (combined.length > 0) {
+				this._models = combined;
+				this._onDidModelsChange.fire(this.filteredModels());
+			}
+		}
+		return this.filteredModels();
+	}
+
+	async configure(config: IHermesBridgeConfig): Promise<void> {
+		let shouldRefresh = false;
+
+		if (config.engine && config.engine !== this._engine) {
+			this._engine = config.engine;
+			this._models = [];
+			shouldRefresh = true;
+		}
+		if (config.apiKey !== undefined && config.apiKey !== this._apiKey) {
+			this._apiKey = config.apiKey || undefined;
+			shouldRefresh = true;
+		}
+		if (config.freeOnly !== undefined && config.freeOnly !== this._freeOnly) {
+			this._freeOnly = config.freeOnly;
+			this._onDidModelsChange.fire(this.filteredModels());
+		}
+		if (config.preferredPort && config.preferredPort !== this._preferredPort) {
+			this._preferredPort = config.preferredPort;
+		}
+		if (config.bindHost && config.bindHost !== this._bindHost) {
+			this._bindHost = config.bindHost;
+			this._startPromise = undefined;
+		}
+
+		await this.ensureStarted();
+		if (shouldRefresh) {
+			await this.listModels(true);
+		}
+	}
+
+	private filteredModels(): readonly IHermesBridgeModel[] {
+		return this._freeOnly ? this._models.filter(m => m.isFree) : this._models;
+	}
+
+	async gatewayConnect(url: string, authToken?: string): Promise<void> {
+		await this.gatewayDisconnect();
+		const targetUrl = await this.resolveAuthenticatedGatewayUrl(url, authToken);
+
+		await new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const ws = new WebSocket(targetUrl);
+			this._gwWs = ws;
+
+			const timer = setTimeout(() => {
+				if (!settled) {
+					settled = true;
+					ws.close();
+					reject(new Error(`Timed out connecting to Hermes gateway at ${url}`));
+				}
+			}, 10000);
+
+			ws.onopen = () => {
+				if (!settled) {
+					settled = true;
+					clearTimeout(timer);
+					resolve();
+				}
+			};
+			ws.onerror = () => {
+				if (!settled) {
+					settled = true;
+					clearTimeout(timer);
+					reject(new Error(`Failed to connect to Hermes gateway at ${url}`));
+				}
+			};
+			ws.onclose = ev => {
+				clearTimeout(timer);
+				const reason = ev.reason || (ev.code !== 1000 ? `Connection closed (code ${ev.code})` : undefined);
+				if (!settled) {
+					settled = true;
+					reject(new Error(reason ?? `Connection closed while connecting to ${url}`));
+				}
+				for (const [, p] of this._gwPending) {
+					p.reject(new Error(reason ?? 'Disconnected from Hermes gateway'));
+				}
+				this._gwPending.clear();
+				if (this._gwWs === ws) {
+					this._gwWs = undefined;
+				}
+				this._onDidGatewayClose.fire(reason);
+			};
+			ws.onmessage = ev => {
+				for (const line of String(ev.data).split('\n')) {
+					const trimmed = line.trim();
+					if (!trimmed) {
+						continue;
+					}
+					let msg: Record<string, unknown>;
+					try {
+						msg = JSON.parse(trimmed);
+					} catch {
+						continue;
+					}
+					if (typeof msg.id === 'number' && this._gwPending.has(msg.id)) {
+						const p = this._gwPending.get(msg.id)!;
+						this._gwPending.delete(msg.id);
+						if (msg.error && typeof msg.error === 'object') {
+							p.reject(new Error(String((msg.error as Record<string, unknown>).message ?? 'Hermes RPC error')));
+						} else {
+							p.resolve(msg.result);
+						}
+						continue;
+					}
+					const params = (msg.params && typeof msg.params === 'object') ? msg.params as Record<string, unknown> : undefined;
+					const eventType = typeof msg.event === 'string'
+						? msg.event
+						: (msg.method === 'event' && params && typeof params.type === 'string' ? params.type : undefined);
+					if (eventType) {
+						const sessionId = String(msg.session_id ?? params?.session_id ?? '');
+						const payload = (msg.payload && typeof msg.payload === 'object'
+							? msg.payload
+							: (params?.payload && typeof params.payload === 'object' ? params.payload : {})) as Record<string, unknown>;
+						this._onDidGatewayEvent.fire({ type: eventType, sessionId, payload });
+					}
+				}
+			};
+		});
+	}
+
+	async gatewayDisconnect(): Promise<void> {
+		if (this._gwWs) {
+			const ws = this._gwWs;
+			this._gwWs = undefined;
+			ws.onclose = null;
+			ws.onerror = null;
+			ws.onmessage = null;
+			ws.close(1000, 'Client disconnected');
+		}
+		for (const [, p] of this._gwPending) {
+			p.reject(new Error('Disconnected from Hermes gateway'));
+		}
+		this._gwPending.clear();
+	}
+
+	async gatewayRequest(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+		if (!this._gwWs || this._gwWs.readyState !== WebSocket.OPEN) {
+			throw new Error('Not connected to Hermes gateway');
+		}
+		const id = this._gwNextId++;
+		const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+		return new Promise((resolve, reject) => {
+			this._gwPending.set(id, { resolve, reject });
+			this._gwWs!.send(frame);
+		});
+	}
+
+	private async resolveAuthenticatedGatewayUrl(rawUrl: string, authToken?: string): Promise<string> {
+		const trimmed = authToken?.trim();
+		if (trimmed && trimmed.includes(':')) {
+			const idx = trimmed.indexOf(':');
+			const username = trimmed.slice(0, idx);
+			const password = trimmed.slice(idx + 1);
+			const ticket = await this.loginAndMintTicket(rawUrl, username, password);
+			if (ticket) {
+				return this.appendQueryParam(rawUrl, 'ticket', ticket);
+			}
+		}
+		const token = trimmed || await this.tryResolveLocalToken(rawUrl);
+		return token ? this.appendQueryParam(rawUrl, 'token', token) : rawUrl;
+	}
+
+	private async loginAndMintTicket(rawUrl: string, username: string, password: string): Promise<string | undefined> {
+		try {
+			const parsed = new URL(rawUrl);
+			const proto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+			const base = `${proto}//${parsed.host}`;
+
+			const providersResp = await fetch(`${base}/api/auth/providers`).catch(() => undefined);
+			let providerId = 'basic';
+			if (providersResp?.ok) {
+				const pJson = await providersResp.json() as { providers?: Array<{ id?: string; supports_password?: boolean }> };
+				const pwProv = pJson.providers?.find(p => p.supports_password);
+				if (pwProv?.id) {
+					providerId = pwProv.id;
+				}
+			}
+
+			const loginResp = await fetch(`${base}/auth/password-login`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ provider: providerId, username, password }),
+			});
+			if (!loginResp.ok) {
+				return undefined;
+			}
+			const setCookies = typeof loginResp.headers.getSetCookie === 'function'
+				? loginResp.headers.getSetCookie()
+				: (loginResp.headers.get('set-cookie') ? [loginResp.headers.get('set-cookie')!] : []);
+			const cookieHeader = setCookies.map(c => c.split(';')[0]).join('; ');
+
+			const ticketResp = await fetch(`${base}/api/auth/ws-ticket`, {
+				method: 'POST',
+				headers: cookieHeader ? { Cookie: cookieHeader } : {},
+			});
+			if (!ticketResp.ok) {
+				return undefined;
+			}
+			const ticketJson = await ticketResp.json() as { ticket?: string };
+			return ticketJson.ticket;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async tryResolveLocalToken(rawUrl: string): Promise<string | undefined> {
+		try {
+			const parsed = new URL(rawUrl);
+			if (parsed.searchParams.has('token') || parsed.searchParams.has('ticket') || (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost')) {
+				return undefined;
+			}
+			const proto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+			const resp = await fetch(`${proto}//${parsed.host}/`);
+			if (!resp.ok) {
+				return undefined;
+			}
+			const html = await resp.text();
+			const match = html.match(/__HERMES_SESSION_TOKEN__\s*=\s*"([^"]+)"/);
+			return match?.[1];
+		} catch {
+			return undefined;
+		}
+	}
+
+	private appendQueryParam(rawUrl: string, key: string, value: string): string {
+		try {
+			const parsed = new URL(rawUrl);
+			if (!parsed.searchParams.has(key)) {
+				parsed.searchParams.set(key, value);
+			}
+			return parsed.toString();
+		} catch {
+			return rawUrl;
+		}
+	}
+}
+
