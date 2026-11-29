@@ -1,0 +1,1730 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
+import { createHash } from 'crypto';
+import { EventEmitter as NodeEventEmitter } from 'events';
+import { mkdtemp, rm, stat } from 'fs/promises';
+import { Duplex } from 'stream';
+import type WebSocket from 'ws';
+import { SequencerByKey } from '../../../base/common/async.js';
+import { equals } from '../../../base/common/arrays.js';
+import { CancellationToken, CancellationTokenSource } from '../../../base/common/cancellation.js';
+import { CancellationError, getErrorMessage, isCancellationError } from '../../../base/common/errors.js';
+import { Emitter, Event } from '../../../base/common/event.js';
+import { Disposable, DisposableMap, DisposableStore, IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+import { join, posix, win32 } from '../../../base/common/path.js';
+import { extUriBiasedIgnorePathCase } from '../../../base/common/resources.js';
+import { StopWatch } from '../../../base/common/stopwatch.js';
+import { hasKey } from '../../../base/common/types.js';
+import { URI } from '../../../base/common/uri.js';
+import { vArray, vLiteral, vObj, vOptionalProp, vString, vUnknown } from '../../../base/common/validation.js';
+import { findExecutable } from '../../../base/node/processes.js';
+import { localize } from '../../../nls.js';
+import { IConfigurationService } from '../../configuration/common/configuration.js';
+import { INativeEnvironmentService } from '../../environment/common/environment.js';
+import { IGitHubService } from '../../github/common/githubService.js';
+import { ILogService } from '../../log/common/log.js';
+import { IProductService } from '../../product/common/productService.js';
+import { IRequestService } from '../../request/common/request.js';
+import { writeCertificatesFile, writeUserDataCertificatesFile } from '../../request/node/certificates.js';
+import { getResolvedShellEnv } from '../../shell/node/shellEnv.js';
+import { ITelemetryService } from '../../telemetry/common/telemetry.js';
+import { type AgentHostEndpointAddress, selectAgentHostEndpoint } from '../common/agentHostEndpointRegistry.js';
+import { telemetryLevelToAgentHostValue } from '../common/agentHostTelemetry.js';
+import { DevContainerConnectStage, DevContainerEnvironmentVolumeLookupTimeoutMs, DevContainerFolderContainersLookupTimeoutMs, IDevContainerAgentHostConfig, IDevContainerAgentHostConnectFailure, IDevContainerAgentHostConnectResult, IDevContainerAgentHostMainService, IDevContainerAgentHostSandboxSupport, IDevContainerAgentHostUserStateReport, IDevContainerHostFolderContainer, VSCODE_REMOTE_CONTAINERS_SESSION_ENV, type DevContainerAgentHostSource } from '../common/devContainerAgentHost.js';
+import { devContainerEnvironmentScheme, IDevContainerEnvironmentSource } from '../common/devContainerEnvironments.js';
+import { DevContainerSample, IDevContainerRepository, devContainerSampleUri, devContainerSamples, getDevContainerSampleFolder } from '../common/devContainerSamples.js';
+import { IRelayMessage } from '../common/relayTransport.js';
+import { getAppNodeModulesUri } from './appNodeModules.js';
+import { hasDevContainerEnvironmentVolume, IPreparedDevContainerEnvironment, prepareDevContainerEnvironment, readDevContainerEnvironmentTestConfiguration, removeDevContainerEnvironment } from './devContainerEnvironments.js';
+import { IPreparedDevContainerSample, prepareDevContainerSample } from './devContainerSamples.js';
+import { AGENT_HOST_CLIENT_FORWARDING_ENV } from './agentHostClientForwarding.js';
+import { IDevContainerSandboxConfiguration, isDevContainerSandboxSupported, parseDevContainerSandboxConfiguration, prepareDevContainerSandboxConfiguration } from './devContainerSandbox.js';
+import { buildCreateDevContainerCacheCommand, buildLinkDevContainerServerCacheCommand, canAddDevContainerServerCacheMount, devContainerServerCacheMount, getDevContainerCliCachePath, getDevContainerServerCachePath } from './devContainerServerCache.js';
+import { DevContainerShell, IDevContainerShellResult } from './devContainerShell.js';
+import { IDevContainerSecurityOptions, IDevContainerStateErrorValues, IDevContainerStateLinkProgress, buildLinkDevContainerStateCommand, findDevContainerStateMount, getDefaultDevContainerIdLabels, getDevContainerSecurityOptions, getDevContainerStateLinkSkippedMessage, getDevContainerStateMount, getDevContainerStateMountTarget, getDevContainerStateTargetKind, getDevContainerStateVolumeLabels, getDevContainerStateVolumeName, getDevContainerUpErrorCause, isDevContainerRunning, isDevContainerStateVolumeFor, parseLinkDevContainerStateOutput, sanitizeDevContainerStateErrorMessage } from './devContainerState.js';
+import { prepareOwnerOnlyDirectory } from './localAgentHostMetadata.js';
+import { ensureRemoteAgentHostCliInstalled } from './remoteAgentHostCliInstaller.js';
+import {
+	COLD_AGENT_HOST_REGISTRATION_TIMEOUT_MS,
+	DETECT_MUSL_COMMAND,
+	ISshExec,
+	buildAgentHostSpawnCommand,
+	buildAgentRelayCommand,
+	filterLiveAgentHostEndpoints,
+	formatAgentHostUrlHost,
+	getRemoteCLIDataDir,
+	resolveRemotePlatform,
+	runAgentEndpoints,
+	shellEscape,
+	waitForNewStandaloneEndpoint,
+} from './sshRemoteAgentHostHelpers.js';
+
+const LOG_PREFIX = '[DevContainerAgentHost]';
+const DEV_CONTAINER_LOG_ARGS = ['--log-level', 'debug'] as const;
+const DEV_CONTAINER_RELAY_CONNECTION_TIMEOUT_MS = 30_000;
+/** `docker ps` format that prints a container's folder and configuration file id labels and its state as a JSON array. */
+const devContainerFolderContainerFormat = '[{{json (.Label "devcontainer.local_folder")}},{{json (.Label "devcontainer.config_file")}},{{json .State}}]';
+
+function getDevContainerShellArgs(workspaceFolder: string | readonly string[]): readonly string[] {
+	return ['exec', ...DEV_CONTAINER_LOG_ARGS, ...typeof workspaceFolder === 'string' ? ['--workspace-folder', workspaceFolder] : workspaceFolder, '/bin/sh'];
+}
+
+export function getDevContainerExecArgs(workspaceFolder: string | readonly string[], command: string): readonly string[] {
+	return [...getDevContainerShellArgs(workspaceFolder), '-c', command];
+}
+
+function toDevContainerExec(run: (command: string) => Promise<IDevContainerShellResult>): ISshExec {
+	return async (command, options) => {
+		const result = await run(command);
+		if (result.code !== 0 && !options?.ignoreExitCode) {
+			throw new Error(localize('devContainerAgentHost.commandFailed', "Dev Container command failed (exit {0}): {1}\nstderr: {2}", result.code, command, result.stderr));
+		}
+		return result;
+	};
+}
+
+function getSourceKey(source: DevContainerAgentHostSource): string {
+	if (typeof source === 'string') {
+		return extUriBiasedIgnorePathCase.getComparisonKey(URI.file(source));
+	}
+	if (hasKey(source, { environmentId: true })) {
+		return `${devContainerEnvironmentScheme}:${source.environmentId}`;
+	}
+	const sample = devContainerSamples.find(sample => sample.id === source.sampleId);
+	if (!sample) {
+		throw new Error(localize('devContainerAgentHost.unknownSample', "Unknown Dev Container sample: {0}", source.sampleId));
+	}
+	return devContainerSampleUri(sample).toString();
+}
+
+function getConfigSource(config: IDevContainerAgentHostConfig): DevContainerAgentHostSource {
+	return hasKey(config, { workspaceFolder: true }) ? config.workspaceFolder : config;
+}
+
+/** Waits for the relay WebSocket to open while observing every terminal startup condition. */
+export function waitForDevContainerRelayConnection(
+	webSocket: NodeEventEmitter,
+	child: NodeEventEmitter,
+	token: CancellationToken,
+	timeoutMs = DEV_CONTAINER_RELAY_CONNECTION_TIMEOUT_MS,
+): Promise<void> {
+	if (token.isCancellationRequested) {
+		return Promise.reject(new CancellationError());
+	}
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		const finish = (error?: Error) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timeoutHandle);
+			cancellationListener.dispose();
+			webSocket.off('open', onOpen);
+			webSocket.off('error', onError);
+			webSocket.off('close', onWebSocketClose);
+			child.off('error', onError);
+			child.off('close', onChildClose);
+			if (error) {
+				reject(error);
+			} else {
+				resolve();
+			}
+		};
+		const onOpen = () => finish();
+		const onError = (error: Error) => finish(error);
+		const onWebSocketClose = (code: number) => finish(new Error(`Dev Container relay WebSocket closed before connecting (code ${code})`));
+		const onChildClose = (code: number | null, signal: NodeJS.Signals | null) => finish(new Error(`Dev Container relay process exited before connecting (exit code ${code ?? 'unknown'}${signal ? `, signal ${signal}` : ''})`));
+		const timeoutHandle = setTimeout(() => finish(new Error(`Timed out waiting for Dev Container relay to connect after ${timeoutMs}ms`)), timeoutMs);
+		const cancellationListener = token.onCancellationRequested(() => finish(new CancellationError()));
+
+		webSocket.once('open', onOpen);
+		webSocket.once('error', onError);
+		webSocket.once('close', onWebSocketClose);
+		child.once('error', onError);
+		child.once('close', onChildClose);
+	});
+}
+
+interface IDevContainerUpResult {
+	readonly containerId: string;
+	readonly remoteWorkspaceFolder: string;
+	readonly remoteUser?: string;
+}
+
+interface IDevContainerMount {
+	readonly Type: string;
+	readonly Source: string;
+	readonly Destination: string;
+	readonly Name?: string;
+}
+
+export interface IDevContainerShellExec extends IDisposable {
+	readonly exec: ISshExec;
+}
+
+const devContainerUpResultValidator = vObj({
+	outcome: vLiteral('success'),
+	containerId: vString(),
+	remoteWorkspaceFolder: vString(),
+	remoteUser: vOptionalProp(vString()),
+});
+
+const devContainerUserCommandsResultValidator = vObj({
+	outcome: vLiteral('success'),
+});
+
+const devContainerErrorResultValidator = vObj({
+	outcome: vLiteral('error'),
+	description: vOptionalProp(vString()),
+	message: vOptionalProp(vString()),
+});
+
+const devContainerStateConfigurationValidator = vObj({
+	configuration: vObj({
+		dockerComposeFile: vOptionalProp(vUnknown()),
+		workspaceMount: vOptionalProp(vUnknown()),
+		mounts: vOptionalProp(vUnknown()),
+		runArgs: vOptionalProp(vUnknown()),
+	}),
+	mergedConfiguration: vOptionalProp(vObj({
+		mounts: vOptionalProp(vArray(vUnknown())),
+	})),
+});
+
+const devContainerMountsValidator = vArray(vObj({
+	Type: vString(),
+	Source: vString(),
+	Destination: vString(),
+	Name: vOptionalProp(vString()),
+}));
+
+/** How to read the container user's HOME as the Agent Host's shell sees it. */
+interface IDevContainerUserQuery {
+	/** Selects the container for `devcontainer exec`. */
+	readonly selectorArgs: readonly string[];
+	readonly environment: NodeJS.ProcessEnv | undefined;
+	/** Whether `remoteEnv` may set HOME, which only `devcontainer exec` applies. */
+	readonly remoteEnvSetsHome: () => Promise<boolean>;
+}
+
+/** Whether `remoteEnv` in any of the Dev Container configurations or metadata entries sets HOME. */
+export function devContainerRemoteEnvSetsHome(entries: readonly unknown[]): boolean {
+	const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+	return entries.some(entry => isRecord(entry) && isRecord(entry.remoteEnv) && Object.hasOwn(entry.remoteEnv, 'HOME'));
+}
+
+/** Testable relay abstraction owned by the shared-process launcher. */
+export interface IDevContainerRelay extends IDisposable {
+	send(message: string): void;
+}
+
+class DevContainerRelay extends Disposable implements IDevContainerRelay {
+	constructor(
+		readonly process: ChildProcessWithoutNullStreams,
+		readonly webSocket: WebSocket,
+	) {
+		super();
+		this._register(toDisposable(() => {
+			webSocket.close();
+			if (!process.killed) {
+				process.kill();
+			}
+		}));
+	}
+
+	send(message: string): void {
+		if (this.webSocket.readyState === this.webSocket.OPEN) {
+			this.webSocket.send(message);
+		}
+	}
+}
+
+/** Launches Dev Containers and relays their Agent Host protocol on the owning host. */
+export abstract class DevContainerAgentHostService extends Disposable implements IDevContainerAgentHostMainService {
+	declare readonly _serviceBrand: undefined;
+
+	private readonly _onDidRelayMessage = this._register(new Emitter<IRelayMessage>());
+	readonly onDidRelayMessage = this._onDidRelayMessage.event;
+
+	readonly onDidRelayActivity: Event<string> = Event.None;
+
+	private readonly _onDidRelayClose = this._register(new Emitter<string>());
+	readonly onDidRelayClose = this._onDidRelayClose.event;
+
+	private readonly _onDidCloseConnection = this._register(new Emitter<string>());
+	readonly onDidCloseConnection = this._onDidCloseConnection.event;
+
+	private readonly _onDidOutput = this._register(new Emitter<{ readonly connectionId: string; readonly data: string }>());
+	readonly onDidOutput = this._onDidOutput.event;
+	private readonly _onDidChangeSandboxSupport = this._register(new Emitter<IDevContainerAgentHostSandboxSupport>());
+	readonly onDidChangeSandboxSupport = this._onDidChangeSandboxSupport.event;
+	private readonly _onDidReportUserState = this._register(new Emitter<IDevContainerAgentHostUserStateReport>());
+	readonly onDidReportUserState = this._onDidReportUserState.event;
+	private readonly _onDidFailConnect = this._register(new Emitter<IDevContainerAgentHostConnectFailure>());
+	readonly onDidFailConnect = this._onDidFailConnect.event;
+
+	private readonly _connections = this._register(new DisposableMap<string, IDevContainerRelay>());
+	private readonly _connectionStores = this._register(new DisposableMap<string, DisposableStore>());
+	/** What each connection attempt is doing, for telemetry when it fails. */
+	private readonly _connectStages = new Map<string, DevContainerConnectStage>();
+	private readonly _connectionTokenSources = new Map<string, CancellationTokenSource>();
+	private readonly _connectionWorkspaces = new Map<string, string>();
+	private readonly _containerIds = new Map<string, string>();
+	private readonly _suspendedWorkspaces = new Set<string>();
+	/** Environment identifiers are never reused, so no client, even when resuming, may recreate a deleted environment. */
+	private readonly _removedEnvironments = new Set<string>();
+	private readonly _containerOperations = new SequencerByKey<string>();
+	private _nativeRequire: NodeJS.Require | undefined;
+	private _shellEnvironment: Promise<typeof process.env> | undefined;
+	private _dockerExecutable: { path: string; executable: Promise<string | undefined> } | undefined;
+	private _certificatesFile: Promise<string | undefined> | undefined;
+
+	constructor(
+		@ILogService private readonly _logService: ILogService,
+		@IProductService private readonly _productService: IProductService,
+		@ITelemetryService private readonly _telemetryService: ITelemetryService,
+		@INativeEnvironmentService private readonly _environmentService: INativeEnvironmentService,
+		@IRequestService private readonly _requestService: IRequestService,
+		@IGitHubService private readonly _gitHubService: IGitHubService,
+	) {
+		super();
+	}
+
+	connect(config: IDevContainerAgentHostConfig): Promise<IDevContainerAgentHostConnectResult> {
+		this._disconnect(config.connectionId);
+		const tokenSource = new CancellationTokenSource();
+		this._connectionTokenSources.set(config.connectionId, tokenSource);
+		return this._containerOperations.queue(getSourceKey(getConfigSource(config)), async () => {
+			try {
+				if (tokenSource.token.isCancellationRequested) {
+					throw new CancellationError();
+				}
+				return await this._connect(config, tokenSource);
+			} finally {
+				if (!this._connectionStores.has(config.connectionId) && this._connectionTokenSources.get(config.connectionId) === tokenSource) {
+					this._connectionTokenSources.delete(config.connectionId);
+					tokenSource.dispose();
+				}
+			}
+		});
+	}
+
+	private async _connect(config: IDevContainerAgentHostConfig, tokenSource: CancellationTokenSource): Promise<IDevContainerAgentHostConnectResult> {
+		const source = getConfigSource(config);
+		const workspaceKey = getSourceKey(source);
+		if (this._suspendedWorkspaces.has(workspaceKey) && config.resume !== true) {
+			throw new Error(localize('devContainerAgentHost.containerSuspended', "Dev Container for '{0}' is stopped.", config.name));
+		}
+		if (this._removedEnvironments.has(workspaceKey)) {
+			throw new Error(localize('devContainerAgentHost.environmentRemoved', "Dev Container '{0}' was deleted.", config.name));
+		}
+		const store = new DisposableStore();
+		store.add(tokenSource);
+		store.add(toDisposable(() => {
+			if (this._connectionTokenSources.get(config.connectionId) === tokenSource) {
+				this._connectionTokenSources.delete(config.connectionId);
+			}
+		}));
+		this._connectionStores.set(config.connectionId, store);
+		let sampleContainerStarted = false;
+		const registerContainer = (containerId: string) => {
+			this._containerIds.set(workspaceKey, containerId);
+			this._connectionWorkspaces.set(config.connectionId, workspaceKey);
+			store.add(toDisposable(() => this._connectionWorkspaces.delete(config.connectionId)));
+		};
+		this._connectStages.set(config.connectionId, hasKey(config, { workspaceFolder: true }) ? 'readConfig' : 'prepare');
+
+		try {
+			this._logService.info(`${LOG_PREFIX} Starting Dev Container for ${config.name}`);
+			let upResult: IDevContainerUpResult;
+			let workspaceSelector: string | readonly string[];
+			let sandboxEnvironment: NodeJS.ProcessEnv | undefined;
+			let repository: IDevContainerRepository | undefined;
+			if (hasKey(config, { sampleId: true })) {
+				const sample = devContainerSamples.find(sample => sample.id === config.sampleId)!;
+				const prepared = await this._prepareSample(config.connectionId, sample, tokenSource.token, containerId => {
+					sampleContainerStarted = true;
+					registerContainer(containerId);
+				}, config.sandboxEnabled, config.persistUserState);
+				upResult = prepared;
+				workspaceSelector = prepared.cliArgs;
+				repository = prepared.repository;
+			} else if (hasKey(config, { environmentId: true })) {
+				const prepared = await this._prepareEnvironment(config.connectionId, config, tokenSource.token, registerContainer, config.sandboxEnabled, config.persistUserState);
+				upResult = prepared;
+				workspaceSelector = prepared.cliArgs;
+			} else {
+				workspaceSelector = config.workspaceFolder;
+				const configuration = this._readDevContainerConfiguration(config.connectionId, config.workspaceFolder, tokenSource.token);
+				const cacheMountArgs = await this._getServerCacheMountArgs(config.connectionId, configuration, tokenSource.token);
+				if (config.sandboxEnabled) {
+					const directory = await mkdtemp(join(this._environmentService.tmpDir.fsPath, 'vscode-dev-container-sandbox-'));
+					store.add(toDisposable(() => {
+						void rm(directory, { recursive: true, force: true }).catch(error => this._logService.error(`${LOG_PREFIX} Failed to remove sandbox override`, error));
+					}));
+					const sandbox = await this._prepareSandboxConfiguration(configuration, config.workspaceFolder, directory, tokenSource.token);
+					workspaceSelector = ['--workspace-folder', config.workspaceFolder, ...sandbox.args];
+					sandboxEnvironment = sandbox.environment;
+				}
+				const userStateMount = config.persistUserState ? await this._getUserStateMountArgs(config.connectionId, configuration, config.workspaceFolder, tokenSource.token) : { args: [], keepExistingFolders: true };
+				const selectorArgs = typeof workspaceSelector === 'string' ? ['--workspace-folder', workspaceSelector] : workspaceSelector;
+				// `up` starts a stopped container, which a connection without user action must not do, so this checks right before it.
+				if (config.requireRunning && !await this._isFolderContainerRunning(config.workspaceFolder, configuration, tokenSource.token)) {
+					throw new Error(localize('devContainerAgentHost.containerNotRunning', "The Dev Container for '{0}' is not running.", config.name));
+				}
+				const up = await this._runDevContainerStage(
+					config.connectionId,
+					'up',
+					!!config.persistUserState,
+					// Lifecycle commands run after linking user state, so their changes to it persist.
+					['up', ...DEV_CONTAINER_LOG_ARGS, ...selectorArgs, ...cacheMountArgs, ...userStateMount.args, ...config.persistUserState ? ['--skip-post-create'] : [], ...config.requireRunning ? ['--expect-existing-container'] : []],
+					tokenSource.token,
+					sandboxEnvironment,
+					parseDevContainerUpResult,
+				);
+				if (!up.parsed) {
+					throw new Error(localize('devContainerAgentHost.invalidUpResult', "Dev Container CLI returned an invalid result: {0}", up.stdout.trim() || up.stderr.trim()));
+				}
+				upResult = up.parsed;
+				registerContainer(upResult.containerId);
+				this._setConnectStage(config.connectionId, 'link');
+				// Containers created with the setting on keep their volume, so they are linked even if it is off now.
+				const homeFolder = await this._linkUserState(config.connectionId, upResult.containerId, upResult.remoteUser, !!config.persistUserState, userStateMount.keepExistingFolders, tokenSource.token, {
+					selectorArgs,
+					environment: sandboxEnvironment,
+					remoteEnvSetsHome: async () => {
+						try {
+							return devContainerRemoteEnvSetsHome([JSON.parse(await configuration).mergedConfiguration]);
+						} catch {
+							return true;
+						}
+					},
+				});
+				if (config.persistUserState) {
+					await this._runUserCommands(config.connectionId, [...selectorArgs, '--container-id', upResult.containerId], tokenSource.token, sandboxEnvironment, { homeFolder, user: upResult.remoteUser });
+				}
+			}
+
+			this._setConnectStage(config.connectionId, 'agentHostStart');
+			const sandboxSupported = await this._getSandboxSupported(config.connectionId, upResult.containerId, tokenSource.token);
+			this._onDidChangeSandboxSupport.fire({ connectionId: config.connectionId, supported: sandboxSupported });
+			// The container ID skips the CLI's container lookup.
+			const execSelector = [...typeof workspaceSelector === 'string' ? ['--workspace-folder', workspaceSelector] : workspaceSelector, '--container-id', upResult.containerId];
+			const shell = store.add(await this._startShell(config.connectionId, execSelector, tokenSource.token, sandboxEnvironment));
+			const exec = shell.exec;
+			const safeDirectoryStopWatch = StopWatch.create(false);
+			try {
+				await this._configureGitSafeDirectory(config.connectionId, upResult.containerId, upResult.remoteWorkspaceFolder, exec, tokenSource.token);
+				safeDirectoryStopWatch.stop();
+				this._logService.info(`${LOG_PREFIX} Git safe.directory configuration completed in ${safeDirectoryStopWatch.elapsed()}ms`);
+			} catch (error) {
+				safeDirectoryStopWatch.stop();
+				this._logService.warn(`${LOG_PREFIX} Failed to configure Git safe.directory after ${safeDirectoryStopWatch.elapsed()}ms`, error);
+			}
+			const [{ stdout: unameS }, { stdout: unameM }, { stdout: libc }] = await Promise.all([
+				exec('uname -s'),
+				exec('uname -m'),
+				exec(DETECT_MUSL_COMMAND),
+			]);
+			const platform = resolveRemotePlatform(unameS, unameM, libc);
+			if (!platform) {
+				throw new Error(localize('devContainerAgentHost.unsupportedPlatform', "Unsupported Dev Container platform: {0} {1}", unameS.trim(), unameM.trim()));
+			}
+
+			const serverDataFolderName = this._productService.serverDataFolderName ?? '.vscode-server-oss';
+			const quality = this._productService.quality || 'insider';
+			const cliCacheDir = await this._configureCaches(config.connectionId, upResult.containerId, serverDataFolderName, platform, exec, tokenSource.token);
+			const cliInstallation = await ensureRemoteAgentHostCliInstalled(exec, platform, {
+				serverDataFolderName,
+				quality,
+				commit: this._productService.commit,
+				reportInstalling: () => this._logService.info(`${LOG_PREFIX} Installing VS Code CLI in Dev Container...`),
+				logService: this._logService,
+				logPrefix: LOG_PREFIX,
+				cliCacheDir,
+				reportCacheStatus: message => this._reportOutput(config.connectionId, `${message}\n`),
+			});
+			const { cliBin } = cliInstallation;
+			const cliDataDir = getRemoteCLIDataDir(serverDataFolderName);
+			const initial = await runAgentEndpoints(exec, cliBin, cliDataDir);
+			const live = await filterLiveAgentHostEndpoints(exec, initial.endpoints);
+			let endpoint = selectAgentHostEndpoint(live, this._productService.quality, undefined);
+			if (!endpoint) {
+				const sessionId = this._telemetryService.sessionId;
+				// Lets the Agent Host forward the Git configuration, identity, credentials and agents of clients offering them.
+				const spawnCommand = `${VSCODE_REMOTE_CONTAINERS_SESSION_ENV}=${shellEscape(sessionId)} ${AGENT_HOST_CLIENT_FORWARDING_ENV}=1 ${buildAgentHostSpawnCommand(
+					cliBin,
+					serverDataFolderName,
+					initial.userDataPath,
+					telemetryLevelToAgentHostValue(this._telemetryService.telemetryLevel),
+				)}`;
+				// The Agent Host keeps this command running, so it cannot share the startup shell.
+				void this._createExec(config.connectionId, execSelector, tokenSource.token, sandboxEnvironment)(spawnCommand, { ignoreExitCode: true }).catch(error => {
+					this._logService.warn(`${LOG_PREFIX} Agent Host spawn command failed`, error);
+				});
+				this._logService.info(`${LOG_PREFIX} Waiting for the new agent host to register...`);
+				endpoint = await waitForNewStandaloneEndpoint(
+					exec,
+					cliBin,
+					cliDataDir,
+					initial.userDataPath,
+					live,
+					{
+						timeoutMs: COLD_AGENT_HOST_REGISTRATION_TIMEOUT_MS,
+						token: tokenSource.token,
+						progress: elapsedMs => this._logService.info(`${LOG_PREFIX} Waiting for the new agent host to register... (${Math.floor(elapsedMs / 1000)} seconds elapsed)`),
+					},
+				);
+			}
+
+			const relayCommand = `${VSCODE_REMOTE_CONTAINERS_SESSION_ENV}=${shellEscape(this._telemetryService.sessionId)} ${buildAgentRelayCommand(cliBin, cliDataDir, endpoint.instanceId, initial.userDataPath)}`;
+			store.delete(shell);
+			this._setConnectStage(config.connectionId, 'connect');
+			const relay = await this._createRelay(
+				config.connectionId,
+				execSelector,
+				relayCommand,
+				endpoint.endpoint,
+				endpoint.connectionToken,
+				tokenSource.token,
+				sandboxEnvironment,
+			);
+			if (tokenSource.token.isCancellationRequested) {
+				relay.dispose();
+				throw new CancellationError();
+			}
+			this._connections.set(config.connectionId, relay);
+			store.add(toDisposable(() => this._connections.deleteAndDispose(config.connectionId)));
+			if (config.resume === true) {
+				this._suspendedWorkspaces.delete(workspaceKey);
+			}
+
+			return {
+				connectionId: config.connectionId,
+				address: `devcontainer:${upResult.containerId}`,
+				name: config.name,
+				remoteWorkspaceFolder: upResult.remoteWorkspaceFolder,
+				sandboxSupported,
+				...await this._sharesClientNetwork(tokenSource.token) ? { sharesClientNetwork: true } : {},
+				...(repository ? { repository } : {}),
+				...(hasKey(config, { workspaceFolder: true }) ? { hostWorkspaceFolder: config.workspaceFolder } : {}),
+			};
+		} catch (error) {
+			const stage = this._connectStages.get(config.connectionId);
+			if (stage && !isCancellationError(error) && !tokenSource.token.isCancellationRequested) {
+				// Waiting for the Agent Host to register or its relay to connect timed out.
+				this._onDidFailConnect.fire({ connectionId: config.connectionId, stage: getErrorMessage(error).startsWith('Timed out waiting for ') ? 'timeout' : stage });
+			}
+			if (sampleContainerStarted) {
+				try {
+					await this._changeContainerState(source, 'stop');
+				} catch (cleanupError) {
+					this._logService.error(`${LOG_PREFIX} Failed to stop sample container after preparation failed`, cleanupError);
+					this._reportOutput(config.connectionId, localize('devContainerAgentHost.sampleCleanupFailed', "Failed to stop the sample container after preparation failed: {0}\n", getErrorMessage(cleanupError)));
+				}
+			}
+			if (this._connectionStores.get(config.connectionId) === store) {
+				this._connectionStores.deleteAndDispose(config.connectionId);
+			}
+			throw error;
+		} finally {
+			this._connectStages.delete(config.connectionId);
+		}
+	}
+
+	private _setConnectStage(connectionId: string, stage: DevContainerConnectStage): void {
+		if (this._connectStages.has(connectionId)) {
+			this._connectStages.set(connectionId, stage);
+		}
+	}
+
+	protected _prepareEnvironment(connectionId: string, source: IDevContainerEnvironmentSource, token: CancellationToken, onContainerStarted: (containerId: string) => void, sandboxEnabled?: boolean, persistUserState?: boolean): Promise<IPreparedDevContainerEnvironment> {
+		let errorValues: IDevContainerStateErrorValues | undefined;
+		return prepareDevContainerEnvironment(source, this._getEnvironmentCacheDirectory(source.environmentId), {
+			onContainerStarted,
+			docker: args => this._runReportedDocker(connectionId, args, token),
+			devcontainer: async args => {
+				const stage = args[0] === 'up' ? 'up' : args[0] === 'run-user-commands' ? 'userCommands' : undefined;
+				if (!stage) {
+					return this._runDevContainer(connectionId, args, token);
+				}
+				const { stdout, stderr, code, parsed } = await this._runDevContainerStage<unknown>(connectionId, stage, !!persistUserState, args, token, undefined, stage === 'up' ? parseDevContainerUpResult : parseDevContainerUserCommandsResult, errorValues);
+				if (stage === 'up' && parsed !== undefined) {
+					// Steps after `up`, e.g., cloning a sample, are preparation.
+					this._setConnectStage(connectionId, 'prepare');
+				}
+				return { stdout, stderr, code };
+			},
+			linkUserState: async (containerId, remoteUser, selectorArgs, keepExistingFolders) => {
+				this._setConnectStage(connectionId, 'link');
+				errorValues = {
+					// The override configuration has no remoteEnv, so only the image's metadata can set HOME.
+					homeFolder: await this._linkUserState(connectionId, containerId, remoteUser, !!persistUserState, keepExistingFolders, token, {
+						selectorArgs,
+						environment: undefined,
+						remoteEnvSetsHome: () => this._containerMetadataSetsHome(containerId, token),
+					}),
+					user: remoteUser,
+				};
+			},
+			reportUserStateMount: error => this._reportPreparedUserStateMount(connectionId, error),
+			testConfiguration: readDevContainerEnvironmentTestConfiguration(process.env),
+		}, sandboxEnabled, persistUserState);
+	}
+
+	private _getEnvironmentCacheDirectory(environmentId: string): string {
+		return join(this._environmentService.userDataPath, 'devContainerEnvironments', environmentId);
+	}
+
+	/** Reports a sample's or environment's state volume, whose failure also fails the connection. */
+	protected _reportPreparedUserStateMount(connectionId: string, error: unknown): void {
+		if (error !== undefined) {
+			this._setConnectStage(connectionId, 'mount');
+		}
+		this._onDidReportUserState.fire(error === undefined
+			? { connectionId, stage: 'mount', outcome: 'added', target: 'volume' }
+			: { connectionId, stage: 'mount', outcome: 'failed', reason: 'volume', target: 'volume', errorMessage: sanitizeDevContainerStateErrorMessage([getErrorMessage(error)]) });
+	}
+
+	private async _runReportedDocker(connectionId: string, args: readonly string[], token: CancellationToken): Promise<{ stdout: string; stderr: string; code: number }> {
+		this._reportOutput(connectionId, `$ ${this._getDockerPath()} ${args.map(arg => JSON.stringify(arg)).join(' ')}\n`);
+		const result = await this._runDocker(args, token);
+		this._reportOutput(connectionId, result.stdout + result.stderr);
+		return result;
+	}
+
+	protected _prepareSample(connectionId: string, sample: DevContainerSample, token: CancellationToken, onContainerStarted: (containerId: string) => void, sandboxEnabled?: boolean, persistUserState?: boolean): Promise<IPreparedDevContainerSample> {
+		let errorValues: IDevContainerStateErrorValues | undefined;
+		return prepareDevContainerSample(sample, join(this._environmentService.userDataPath, 'devContainerSamples', sample.id), {
+			onContainerStarted,
+			docker: async args => {
+				this._reportOutput(connectionId, `$ ${this._getDockerPath()} ${args.map(arg => JSON.stringify(arg)).join(' ')}\n`);
+				const result = await this._runDocker(args, token);
+				this._reportOutput(connectionId, result.stdout + result.stderr);
+				return result;
+			},
+			devcontainer: async args => {
+				const stage = args[0] === 'up' ? 'up' : args[0] === 'run-user-commands' ? 'userCommands' : undefined;
+				if (!stage) {
+					return this._runDevContainer(connectionId, args, token);
+				}
+				const { stdout, stderr, code, parsed } = await this._runDevContainerStage<unknown>(connectionId, stage, !!persistUserState, args, token, undefined, stage === 'up' ? parseDevContainerUpResult : parseDevContainerUserCommandsResult, errorValues);
+				if (stage === 'up' && parsed !== undefined) {
+					// Steps after `up`, e.g., cloning a sample, are preparation.
+					this._setConnectStage(connectionId, 'prepare');
+				}
+				return { stdout, stderr, code };
+			},
+			linkUserState: async (containerId, remoteUser, selectorArgs, configuration, keepExistingFolders) => {
+				this._setConnectStage(connectionId, 'link');
+				errorValues = {
+					homeFolder: await this._linkUserState(connectionId, containerId, remoteUser, !!persistUserState, keepExistingFolders, token, {
+						selectorArgs,
+						environment: undefined,
+						remoteEnvSetsHome: async () => devContainerRemoteEnvSetsHome([configuration]) || this._containerMetadataSetsHome(containerId, token),
+					}),
+					user: remoteUser,
+				};
+			},
+			reportUserStateMount: error => this._reportPreparedUserStateMount(connectionId, error),
+			readSource: async () => {
+				const lifetime = new DisposableStore();
+				try {
+					const cancellationToken = token;
+					CancellationToken.throwIfCanceled(cancellationToken);
+					const client = lifetime.add(this._gitHubService.acquireAnonymousClient());
+					const repository = { owner: 'microsoft', repo: getDevContainerSampleFolder(sample) };
+					const commitSha = await client.content.resolveRef(repository, 'HEAD', cancellationToken, { caller: 'agentHost.devContainerSample' });
+					const content = await client.content.getRawFile(repository, commitSha, '.devcontainer/devcontainer.json', cancellationToken, { caller: 'agentHost.devContainerSample' });
+					return { commitSha, content };
+				} finally {
+					lifetime.dispose();
+				}
+			},
+		}, sandboxEnabled, persistUserState);
+	}
+
+	private async _readDevContainerConfiguration(connectionId: string, workspaceFolder: string, token: CancellationToken): Promise<string> {
+		const result = await this._runDevContainer(connectionId, ['read-configuration', ...DEV_CONTAINER_LOG_ARGS, '--workspace-folder', workspaceFolder, '--include-merged-configuration'], token);
+		if (result.code !== 0) {
+			throw new Error(`Cannot read Dev Container configuration (exit ${result.code}): ${result.stderr}`);
+		}
+		return result.stdout;
+	}
+
+	protected async _prepareSandboxConfiguration(configuration: Promise<string>, workspaceFolder: string, directory: string, token: CancellationToken): Promise<IDevContainerSandboxConfiguration> {
+		return prepareDevContainerSandboxConfiguration(await configuration, directory, workspaceFolder, await this._resolveDevContainerEnvironment(), token);
+	}
+
+	protected async _getSandboxSupported(_connectionId: string, containerId: string, token: CancellationToken): Promise<boolean> {
+		const result = await this._runDocker(['inspect', '--format', '{{json .}}', containerId], token);
+		if (result.code !== 0) {
+			throw new Error(`Cannot inspect Dev Container sandbox options (exit ${result.code}): ${result.stderr}`);
+		}
+		return isDevContainerSandboxSupported(result.stdout);
+	}
+
+	private async _getServerCacheMountArgs(connectionId: string, configuration: Promise<string>, token: CancellationToken): Promise<readonly string[]> {
+		try {
+			if (canAddDevContainerServerCacheMount(await configuration)) {
+				return ['--mount', devContainerServerCacheMount];
+			}
+			this._logService.info(`${LOG_PREFIX} Keeping configured container mounts; server cache sharing requires an existing vscode volume mount`);
+		} catch (error) {
+			if (isCancellationError(error) || token.isCancellationRequested) {
+				throw error;
+			}
+			this._logService.warn(`${LOG_PREFIX} Cannot add optional shared server cache mount`, error);
+			this._reportOutput(connectionId, `Cannot add optional shared server cache mount: ${getErrorMessage(error)}\n`);
+		}
+		return [];
+	}
+
+	/**
+	 * Mount arguments for a new container's user state volume. Existing folders in the home folders are kept when linking
+	 * unless the container is new or was stopped, so no process may be using them.
+	 */
+	private async _getUserStateMountArgs(connectionId: string, configuration: Promise<string>, workspaceFolder: string, token: CancellationToken): Promise<{ readonly args: readonly string[]; readonly keepExistingFolders: boolean }> {
+		this._setConnectStage(connectionId, 'mount');
+		let output: string;
+		try {
+			output = await configuration;
+		} catch (error) {
+			if (isCancellationError(error) || token.isCancellationRequested) {
+				throw error;
+			}
+			// The Dev Container CLI reports the error when starting the container.
+			this._logService.info(`${LOG_PREFIX} Not keeping user state on a volume: cannot read the configuration`, error);
+			this._reportOutput(connectionId, 'Not keeping user state on a volume: cannot read the configuration.\n');
+			this._onDidReportUserState.fire({ connectionId, stage: 'mount', outcome: 'skipped', reason: 'configUnreadable' });
+			return { args: [], keepExistingFolders: true };
+		}
+		let reason = 'config';
+		let target: string | undefined;
+		let keepExistingFolders = true;
+		try {
+			const { content, error } = devContainerStateConfigurationValidator.validate(JSON.parse(output));
+			if (error) {
+				throw new Error(`Invalid Dev Container configuration: ${error.message}`);
+			}
+			// `--mount` does not substitute ${devcontainerId}, so compute the id the CLI gives a new container.
+			const { configPath } = parseDevContainerSandboxConfiguration(output);
+			const idLabels = getDefaultDevContainerIdLabels(process.platform, workspaceFolder, configPath);
+			const mountTarget = getDevContainerStateMountTarget(content.configuration, content.mergedConfiguration?.mounts);
+			target = getDevContainerStateTargetKind(mountTarget);
+			// Only new containers get the mount; adding it to an existing Compose container could recreate it.
+			reason = 'listContainers';
+			const existing = await this._runDocker(['ps', '-a', '--format', '{{.State}}', ...idLabels.flatMap(label => ['--filter', `label=${label}`])], token);
+			if (existing.code !== 0) {
+				throw new Error(`Cannot list Docker containers (exit ${existing.code}): ${existing.stderr}`);
+			}
+			const states = existing.stdout.split(/\r?\n/).filter(state => state.trim());
+			keepExistingFolders = states.some(isDevContainerRunning);
+			if (states.length) {
+				this._logService.info(`${LOG_PREFIX} Keeping existing container mounts; only new containers keep user state on a volume`);
+				this._onDidReportUserState.fire({ connectionId, stage: 'mount', outcome: 'existingContainer', target });
+				return { args: [], keepExistingFolders };
+			}
+			reason = 'volume';
+			await this._ensureUserStateVolume(idLabels, token);
+			this._onDidReportUserState.fire({ connectionId, stage: 'mount', outcome: 'added', target });
+			return { args: ['--mount', getDevContainerStateMount(idLabels, mountTarget)], keepExistingFolders };
+		} catch (error) {
+			if (isCancellationError(error) || token.isCancellationRequested) {
+				throw error;
+			}
+			this._logService.warn(`${LOG_PREFIX} Cannot add user state volume mount`, error);
+			this._reportOutput(connectionId, `Cannot add user state volume mount: ${getErrorMessage(error)}\n`);
+			this._onDidReportUserState.fire({ connectionId, stage: 'mount', outcome: 'failed', reason, target, errorMessage: sanitizeDevContainerStateErrorMessage([getErrorMessage(error)]) });
+			return { args: [], keepExistingFolders };
+		}
+	}
+
+	private async _ensureUserStateVolume(idLabels: readonly string[], token: CancellationToken): Promise<void> {
+		const name = getDevContainerStateVolumeName(idLabels);
+		const volumes = await this._runDocker(['volume', 'ls', '--format', '{{.Name}}'], token);
+		if (volumes.code !== 0) {
+			throw new Error(`Cannot list Docker volumes (exit ${volumes.code}): ${volumes.stderr}`);
+		}
+		if (volumes.stdout.split(/\r?\n/).includes(name)) {
+			const inspected = await this._runDocker(['volume', 'inspect', '--format', '{{json .Labels}}', name], token);
+			if (inspected.code !== 0) {
+				throw new Error(`Cannot inspect Docker volume ${name} (exit ${inspected.code}): ${inspected.stderr}`);
+			}
+			if (!isDevContainerStateVolumeFor(JSON.parse(inspected.stdout), idLabels)) {
+				throw new Error(`Docker volume ${name} is not the state volume of this dev container`);
+			}
+			return;
+		}
+		const created = await this._runDocker(['volume', 'create', ...getDevContainerStateVolumeLabels(idLabels).flatMap(label => ['--label', label]), name], token);
+		if (created.code !== 0) {
+			throw new Error(`Cannot create Docker volume ${name} (exit ${created.code}): ${created.stderr}`);
+		}
+	}
+
+	/**
+	 * Links user state folders to the container's user state volume, if it has one. `enabled` is whether the setting is on.
+	 * `keepExistingFolders` is whether the container was running before `up`, so its processes may be using the folders.
+	 * Returns the container user's home folder if it was read.
+	 */
+	private async _linkUserState(connectionId: string, containerId: string, remoteUser: string | undefined, enabled: boolean, keepExistingFolders: boolean, token: CancellationToken, userQuery: IDevContainerUserQuery): Promise<string | undefined> {
+		let reason = 'inspect';
+		let target: string | undefined;
+		let exitCode: number | undefined;
+		let homeFolder: string | undefined;
+		let progress: IDevContainerStateLinkProgress | undefined;
+		const getProgress = () => progress && {
+			restoredFolders: progress.restoredFolders,
+			movedFolders: progress.movedFolders,
+			createdFolders: progress.createdFolders,
+			existingFolders: progress.existingFolders,
+			skippedFolders: progress.skippedFolders,
+			skipReasons: progress.skipReasons,
+			...(progress.scriptUser ? { scriptUser: progress.scriptUser } : {}),
+			...(progress.capChown !== undefined ? { capChown: progress.capChown, capDacOverride: progress.capDacOverride, capDacReadSearch: progress.capDacReadSearch, capFowner: progress.capFowner } : {}),
+			...(progress.stateOwner ? { stateOwner: progress.stateOwner } : {}),
+			...(progress.volumeOwner ? { volumeOwner: progress.volumeOwner } : {}),
+		};
+		try {
+			const mount = findDevContainerStateMount(await this._getContainerMounts(connectionId, containerId, token));
+			if (!mount) {
+				if (enabled) {
+					this._onDidReportUserState.fire({ connectionId, stage: 'link', outcome: 'noMount' });
+				}
+				return undefined;
+			}
+			target = getDevContainerStateTargetKind(mount.Destination);
+			reason = 'remoteUser';
+			if (!remoteUser) {
+				throw new Error('The Dev Container CLI did not report the remote user');
+			}
+			reason = 'user';
+			const userScript = 'id -u; id -g; printf "%s\\n" "$HOME"';
+			// The Agent Host's shell gets `remoteEnv`, which can set another HOME. Only the slower `devcontainer exec` resolves it.
+			const user = await userQuery.remoteEnvSetsHome()
+				? await this._runDevContainer(connectionId, getDevContainerExecArgs([...userQuery.selectorArgs, '--container-id', containerId], userScript), token, userQuery.environment)
+				: await this._runDocker(['exec', '--user', remoteUser, containerId, '/bin/sh', '-c', userScript], token);
+			const [uid, gid, home] = user.stdout.trim().split(/\r?\n/);
+			homeFolder = home;
+			if (user.code !== 0 || !uid || !gid || !homeFolder) {
+				exitCode = user.code;
+				throw new Error(`Cannot read the Dev Container user (exit ${user.code}): ${user.stderr}`);
+			}
+			reason = 'options';
+			const command = buildLinkDevContainerStateCommand({
+				volumePath: mount.Destination,
+				homeFolder,
+				uid,
+				gid,
+				serverDataFolderName: this._productService.serverDataFolderName ?? '.vscode-server-oss',
+				keepExistingFolders,
+			});
+			reason = 'script';
+			const linked = await this._runDocker(['exec', '--user', 'root', containerId, '/bin/sh', '-c', command], token);
+			this._reportOutput(connectionId, linked.stderr);
+			exitCode = linked.code;
+			progress = parseLinkDevContainerStateOutput(linked.stdout);
+			if (linked.code !== 0) {
+				throw new Error(`Cannot link user state (exit ${linked.code}): ${linked.stderr}`);
+			}
+			const skippedMessage = getDevContainerStateLinkSkippedMessage(progress);
+			this._logService.info(skippedMessage ? `${LOG_PREFIX} Not keeping user state on volume ${mount.Name}: ${skippedMessage}` : `${LOG_PREFIX} Keeping user state on volume ${mount.Name}`);
+			this._onDidReportUserState.fire({ connectionId, stage: 'link', outcome: progress.skipped ?? (progress.homeFound ? 'linked' : 'homeNotFound'), ...(progress.skipped ? { step: progress.step } : {}), target, ...getProgress() });
+		} catch (error) {
+			if (isCancellationError(error) || token.isCancellationRequested) {
+				throw error;
+			}
+			if (!enabled && reason === 'inspect') {
+				// With the setting off, only containers known to have a state volume are linked.
+				this._logService.trace(`${LOG_PREFIX} Cannot check for a user state volume`, error);
+				return undefined;
+			}
+			this._logService.warn(`${LOG_PREFIX} Cannot keep user state on its volume`, error);
+			this._reportOutput(connectionId, `Cannot keep user state on its volume: ${getErrorMessage(error)}\n`);
+			const errorMessage = sanitizeDevContainerStateErrorMessage([getErrorMessage(error)], { homeFolder, user: remoteUser });
+			const security = reason === 'inspect' ? {} : await this._getContainerSecurityOptions(containerId, token);
+			if (token.isCancellationRequested) {
+				throw new CancellationError();
+			}
+			this._onDidReportUserState.fire({ connectionId, stage: 'link', outcome: 'failed', reason, step: progress?.step, exitCode, target, ...getProgress(), ...security, errorMessage });
+		}
+		return homeFolder;
+	}
+
+	/** Whether the container's Dev Container metadata, which includes the image's, sets HOME in `remoteEnv`. */
+	private async _containerMetadataSetsHome(containerId: string, token: CancellationToken): Promise<boolean> {
+		const result = await this._runDocker(['inspect', '--format', '{{index .Config.Labels "devcontainer.metadata"}}', containerId], token);
+		try {
+			const metadata: unknown = JSON.parse(result.stdout);
+			return devContainerRemoteEnvSetsHome(Array.isArray(metadata) ? metadata : [metadata]);
+		} catch {
+			// `devcontainer exec` resolves HOME without the metadata.
+			return true;
+		}
+	}
+
+	private async _runUserCommands(connectionId: string, selectorArgs: readonly string[], token: CancellationToken, environment: NodeJS.ProcessEnv | undefined, errorValues: IDevContainerStateErrorValues): Promise<void> {
+		const result = await this._runDevContainerStage(connectionId, 'userCommands', true, ['run-user-commands', ...DEV_CONTAINER_LOG_ARGS, ...selectorArgs], token, environment, parseDevContainerUserCommandsResult, errorValues);
+		if (!result.parsed) {
+			throw new Error(localize('devContainerAgentHost.lifecycleFailed', "Dev Container lifecycle commands failed: {0}", result.stdout.trim() || result.stderr.trim()));
+		}
+	}
+
+	/**
+	 * Runs a Dev Container CLI command and reports its outcome for user state telemetry; `parsed` is set only if it succeeded.
+	 * Reports the outcome and the fixed error cause with the setting on and off, to compare, but error messages only with it on.
+	 */
+	private async _runDevContainerStage<T>(connectionId: string, stage: 'up' | 'userCommands', persistUserState: boolean, args: readonly string[], token: CancellationToken, environment: NodeJS.ProcessEnv | undefined, parse: (stdout: string) => T | undefined, errorValues?: IDevContainerStateErrorValues): Promise<{ stdout: string; stderr: string; code: number; parsed: T | undefined }> {
+		this._setConnectStage(connectionId, stage);
+		const lifecycle = stage === 'up' ? { lifecycleInUp: !args.includes('--skip-post-create') } : {};
+		let result: { stdout: string; stderr: string; code: number };
+		try {
+			result = await this._runDevContainer(connectionId, args, token, environment);
+		} catch (error) {
+			if (!isCancellationError(error) && !token.isCancellationRequested) {
+				const errorCause = getDevContainerUpErrorCause(undefined, getErrorMessage(error));
+				this._onDidReportUserState.fire({ connectionId, stage, outcome: 'failed', reason: 'run', errorCause, ...lifecycle, ...persistUserState ? { errorMessage: sanitizeDevContainerStateErrorMessage([getErrorMessage(error)], errorValues) } : {} });
+			}
+			throw error;
+		}
+		const parsed = parse(result.stdout);
+		const succeeded = result.code === 0 && parsed !== undefined;
+		this._onDidReportUserState.fire(succeeded
+			? { connectionId, stage, outcome: 'succeeded', ...lifecycle }
+			: { connectionId, stage, outcome: 'failed', reason: result.code !== 0 ? 'exitCode' : 'result', exitCode: result.code, errorCause: getDevContainerUpErrorCause(parseDevContainerErrorResult(result.stdout), result.stderr), ...lifecycle, ...persistUserState ? { errorMessage: getDevContainerCliErrorMessage(result.stdout, result.stderr, errorValues) } : {} });
+		return { stdout: result.stdout, stderr: result.stderr, code: result.code, parsed: succeeded ? parsed : undefined };
+	}
+
+	private async _configureCaches(connectionId: string, containerId: string, serverDataFolderName: string, platform: { os: string; arch: string }, exec: ISshExec, token: CancellationToken): Promise<string | undefined> {
+		const reportError = (kind: string, error: Error) => {
+			this._logService.warn(`${LOG_PREFIX} Shared ${kind} cache unavailable; keeping the existing CLI cache`, error);
+			this._reportOutput(connectionId, `Shared ${kind} cache unavailable; keeping the existing CLI cache: ${getErrorMessage(error)}\n`);
+		};
+		try {
+			const mounts = await this._getContainerMounts(connectionId, containerId, token);
+			if (!mounts.some(mount => mount.Type === 'volume' && mount.Name === 'vscode' && mount.Destination === '/vscode')
+				|| mounts.some(mount => mount.Destination.startsWith('/vscode/'))) {
+				throw new Error('The shared vscode volume is not mounted at /vscode without nested mounts');
+			}
+			const { stdout } = await exec('id -u; id -g');
+			const [uid, gid] = stdout.trim().split(/\r?\n/);
+			let cliCacheDir: string | undefined;
+			for (const kind of ['server', 'CLI'] as const) {
+				if (kind === 'CLI' && !this._productService.commit) {
+					continue;
+				}
+				try {
+					const cachePath = kind === 'server' ? getDevContainerServerCachePath(serverDataFolderName, platform) : getDevContainerCliCachePath(serverDataFolderName, platform);
+					const created = await this._runDocker([
+						'exec', '--user', 'root', containerId, '/bin/sh', '-c', buildCreateDevContainerCacheCommand(cachePath, uid, gid),
+					], token);
+					if (created.code !== 0) {
+						throw new Error(`Unable to prepare shared ${kind} cache (exit ${created.code}): ${created.stderr}`);
+					}
+					if (kind === 'server') {
+						await exec(buildLinkDevContainerServerCacheCommand(serverDataFolderName, cachePath));
+						this._logService.info(`${LOG_PREFIX} Using shared server cache at ${cachePath}`);
+						this._reportOutput(connectionId, `Using shared server cache at ${cachePath}\n`);
+					} else {
+						cliCacheDir = cachePath;
+					}
+				} catch (error) {
+					if (isCancellationError(error) || token.isCancellationRequested) {
+						throw error;
+					}
+					reportError(kind, error);
+				}
+			}
+			return cliCacheDir;
+		} catch (error) {
+			if (isCancellationError(error) || token.isCancellationRequested) {
+				throw error;
+			}
+			reportError('server', error);
+			return undefined;
+		}
+	}
+
+	private async _configureGitSafeDirectory(connectionId: string, containerId: string, remoteWorkspaceFolder: string, exec: ISshExec, token: CancellationToken): Promise<void> {
+		const rootResult = await exec(
+			`command -v git >/dev/null 2>&1 && ROOT_FOLDER="$(git -C ${shellEscape(remoteWorkspaceFolder)} rev-parse --show-toplevel)" && test "$(stat -c %u "$ROOT_FOLDER")" != "$(id -u)" && printf '%s' "$ROOT_FOLDER"`,
+			{ ignoreExitCode: true },
+		);
+		const rootFolder = rootResult.stdout.trim()
+			|| /dubious ownership in repository at '(?<root>.+)'/.exec(rootResult.stderr)?.groups?.root;
+		if (!rootFolder || !posix.isAbsolute(rootFolder)) {
+			return;
+		}
+
+		const mounts = await this._getContainerMounts(connectionId, containerId, token);
+		const mount = findContainingBindMount(mounts, rootFolder);
+		if (!mount) {
+			this._logService.trace(`${LOG_PREFIX} Git root '${rootFolder}' is not within a bind mount`);
+			return;
+		}
+
+		const relativePath = posix.relative(mount.Destination, rootFolder);
+		const hostRootFolder = join(mount.Source, relativePath);
+		if (!await this._isHostDirectoryOwnedByCurrentUser(hostRootFolder, token)) {
+			this._logService.trace(`${LOG_PREFIX} Git root '${hostRootFolder}' is not owned by the current host user`);
+			return;
+		}
+
+		const configured = await exec('git config --global --get-all safe.directory', { ignoreExitCode: true });
+		if (configured.stdout.split(/\r?\n/).includes(rootFolder)) {
+			return;
+		}
+		await exec(`git config --global --add safe.directory ${shellEscape(rootFolder)}`);
+		this._logService.info(`${LOG_PREFIX} Added Git root '${rootFolder}' to the Dev Container user's safe.directory list`);
+	}
+
+	protected async _getContainerMounts(connectionId: string, containerId: string, token: CancellationToken): Promise<readonly IDevContainerMount[]> {
+		const result = await this._runDocker(
+			['inspect', '--format', '{{json .Mounts}}', containerId],
+			token,
+		);
+		if (result.code !== 0) {
+			throw new Error(localize('devContainerAgentHost.dockerInspectFailed', "Docker inspect failed (exit {0}): {1}", result.code, result.stderr));
+		}
+		const mounts = parseDevContainerMounts(result.stdout);
+		this._logService.trace(`${LOG_PREFIX} Inspected container mounts for ${connectionId}`);
+		return mounts;
+	}
+
+	/** Reads the container's security settings for link failure telemetry, if Docker can inspect it. */
+	protected async _getContainerSecurityOptions(containerId: string, token: CancellationToken): Promise<IDevContainerSecurityOptions> {
+		try {
+			const result = await this._runDocker(['inspect', '--format', '{{json .HostConfig}}', containerId], token);
+			return result.code === 0 ? getDevContainerSecurityOptions(JSON.parse(result.stdout)) : {};
+		} catch (error) {
+			if (isCancellationError(error)) {
+				throw error;
+			}
+			this._logService.trace(`${LOG_PREFIX} Cannot inspect the container's security settings`, error);
+			return {};
+		}
+	}
+
+	protected async _isHostDirectoryOwnedByCurrentUser(path: string, token: CancellationToken): Promise<boolean> {
+		if (process.platform !== 'win32') {
+			const userId = process.getuid?.();
+			return userId !== undefined && (await stat(path)).uid === userId;
+		}
+
+		const result = await this._runLocalCommand(
+			'powershell',
+			[
+				'-NoProfile',
+				'-NonInteractive',
+				'-Command',
+				'(Get-Acl .).Owner; [System.Security.Principal.WindowsIdentity]::GetCurrent().Name',
+			],
+			await this._resolveShellEnvironment(),
+			token,
+			path,
+		);
+		if (result.code !== 0) {
+			throw new Error(localize('devContainerAgentHost.ownerLookupFailed', "Unable to check the owner of {0}: {1}", path, result.stderr));
+		}
+		const [owner, user] = result.stdout.trim().split(/\r?\n/);
+		return !!owner && owner === user;
+	}
+
+	protected _createExec(connectionId: string, workspaceFolder: string | readonly string[], token: CancellationToken, environment?: NodeJS.ProcessEnv): ISshExec {
+		return toDevContainerExec(command => this._runDevContainer(connectionId, getDevContainerExecArgs(workspaceFolder, command), token, environment));
+	}
+
+	/** Starts one container shell for all startup commands; each separate Dev Container CLI exec takes seconds to start. */
+	protected async _startShell(connectionId: string, workspaceFolder: string | readonly string[], token: CancellationToken, environmentOverride?: NodeJS.ProcessEnv): Promise<IDevContainerShellExec> {
+		const environment = environmentOverride ?? await this._resolveDevContainerEnvironment();
+		if (token.isCancellationRequested) {
+			throw new CancellationError();
+		}
+		const args = getDevContainerShellArgs(workspaceFolder);
+		this._reportOutput(connectionId, `$ devcontainer ${args.map(arg => JSON.stringify(arg)).join(' ')}\n`);
+		const shell = new DevContainerShell(this._spawnDevContainer(args, environment), token, text => this._reportOutput(connectionId, text));
+		return { exec: toDevContainerExec(command => shell.run(command)), dispose: () => shell.dispose() };
+	}
+
+	protected _runLocalCommand(command: string, args: readonly string[], environment: NodeJS.ProcessEnv, token: CancellationToken, cwd?: string): Promise<{ stdout: string; stderr: string; code: number }> {
+		return new Promise((resolve, reject) => {
+			if (token.isCancellationRequested) {
+				reject(new CancellationError());
+				return;
+			}
+			const child = spawn(command, args, {
+				cwd,
+				env: environment,
+				stdio: ['ignore', 'pipe', 'pipe'],
+				windowsHide: true,
+			});
+			let stdout = '';
+			let stderr = '';
+			let settled = false;
+			const finish = (error: Error | undefined, code: number | null) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				cancellationListener.dispose();
+				if (error) {
+					reject(error);
+				} else if (token.isCancellationRequested) {
+					reject(new CancellationError());
+				} else {
+					resolve({ stdout, stderr, code: code ?? -1 });
+				}
+			};
+			const cancellationListener = token.onCancellationRequested(() => {
+				if (!child.killed) {
+					child.kill();
+				}
+			});
+			child.stdout.on('data', data => stdout += data.toString());
+			child.stderr.on('data', data => stderr += data.toString());
+			child.once('error', error => finish(error, null));
+			child.once('close', code => finish(undefined, code));
+		});
+	}
+
+	protected async _createRelay(
+		connectionId: string,
+		workspaceFolder: string | readonly string[],
+		command: string,
+		endpoint: AgentHostEndpointAddress,
+		connectionToken: string | undefined,
+		token: CancellationToken,
+		environmentOverride?: NodeJS.ProcessEnv,
+	): Promise<IDevContainerRelay> {
+		if (token.isCancellationRequested) {
+			throw new CancellationError();
+		}
+		const [environment, nativeRequire] = await Promise.all([
+			environmentOverride ?? this._resolveDevContainerEnvironment(),
+			this._getNativeRequire(),
+		]);
+		if (token.isCancellationRequested) {
+			throw new CancellationError();
+		}
+		const child = this._spawnDevContainer(getDevContainerExecArgs(workspaceFolder, command), environment);
+		const cancellationListener = token.onCancellationRequested(() => {
+			if (!child.killed) {
+				child.kill();
+			}
+		});
+		child.stderr.on('data', data => {
+			const text = data.toString();
+			this._reportOutput(connectionId, text);
+			this._logService.trace(`${LOG_PREFIX} relay stderr: ${text.trimEnd()}`);
+		});
+		const duplex = Duplex.from({ readable: child.stdout, writable: child.stdin });
+		const WS = nativeRequire('ws') as typeof WebSocket;
+		const urlHost = endpoint.type === 'tcp' ? formatAgentHostUrlHost(endpoint.host) : '127.0.0.1';
+		const urlPort = endpoint.type === 'tcp' ? endpoint.port : 80;
+		let url = `ws://${urlHost}:${urlPort}`;
+		if (connectionToken) {
+			url += `?tkn=${encodeURIComponent(connectionToken)}`;
+		}
+		const webSocket = new WS(url, { createConnection: () => duplex });
+
+		try {
+			await waitForDevContainerRelayConnection(webSocket, child, token);
+		} catch (error) {
+			webSocket.once('error', closeError => this._logService.trace(`${LOG_PREFIX} relay WebSocket close error: ${getErrorMessage(closeError)}`));
+			webSocket.close();
+			if (!child.killed) {
+				child.kill();
+			}
+			throw error;
+		} finally {
+			cancellationListener.dispose();
+		}
+
+		const relay = new DevContainerRelay(child, webSocket);
+		webSocket.on('error', error => this._logService.warn(`${LOG_PREFIX} relay WebSocket error`, error));
+		webSocket.on('message', data => {
+			const message = Array.isArray(data)
+				? Buffer.concat(data).toString()
+				: data instanceof ArrayBuffer
+					? Buffer.from(new Uint8Array(data)).toString()
+					: data.toString();
+			this._onDidRelayMessage.fire({ connectionId, data: message });
+		});
+		const close = () => {
+			if (this._connections.get(connectionId) === relay) {
+				this._connections.deleteAndDispose(connectionId);
+				this._connectionStores.deleteAndDispose(connectionId);
+				this._onDidRelayClose.fire(connectionId);
+				this._onDidCloseConnection.fire(connectionId);
+			}
+		};
+		webSocket.once('close', close);
+		child.once('close', close);
+		return relay;
+	}
+
+	protected async _runDevContainer(connectionId: string, args: readonly string[], token: CancellationToken, environmentOverride?: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string; code: number }> {
+		const environment = environmentOverride ?? await this._resolveDevContainerEnvironment();
+		return new Promise((resolve, reject) => {
+			if (token.isCancellationRequested) {
+				reject(new CancellationError());
+				return;
+			}
+			this._reportOutput(connectionId, `$ devcontainer ${args.map(arg => JSON.stringify(arg)).join(' ')}\n`);
+			const child = this._spawnDevContainer(args, environment);
+			let stdout = '';
+			let stderr = '';
+			let settled = false;
+			const finish = (error: Error | undefined, code: number | null) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				cancellationListener.dispose();
+				if (error) {
+					reject(error);
+				} else if (token.isCancellationRequested) {
+					reject(new CancellationError());
+				} else {
+					resolve({ stdout, stderr, code: code ?? -1 });
+				}
+			};
+			const cancellationListener = token.onCancellationRequested(() => {
+				if (!child.killed) {
+					child.kill();
+				}
+			});
+			child.stdout.on('data', data => {
+				const text = data.toString();
+				stdout += text;
+				this._reportOutput(connectionId, text);
+			});
+			child.stderr.on('data', data => {
+				const text = data.toString();
+				stderr += text;
+				this._reportOutput(connectionId, text);
+			});
+			child.once('error', error => {
+				finish(error, null);
+			});
+			child.once('close', code => finish(undefined, code));
+		});
+	}
+
+	private async _getNativeRequire(): Promise<NodeJS.Require> {
+		if (!this._nativeRequire) {
+			const nodeModule = await import('node:module');
+			this._nativeRequire = nodeModule.createRequire(import.meta.url);
+		}
+		return this._nativeRequire;
+	}
+
+	protected abstract _resolveUserShellEnvironment(): Promise<typeof process.env>;
+
+	protected _useSystemCertificates(): boolean {
+		return true;
+	}
+
+	protected async _sharesClientNetwork(_token: CancellationToken): Promise<boolean> {
+		return false;
+	}
+
+	protected _resolveShellEnvironment(): Promise<typeof process.env> {
+		this._shellEnvironment ??= this._doResolveShellEnvironment();
+		return this._shellEnvironment;
+	}
+
+	protected async _doResolveShellEnvironment(inheritedEnvironment = process.env, platform = process.platform): Promise<typeof process.env> {
+		let shellEnvironment: typeof process.env = {};
+		try {
+			shellEnvironment = await this._resolveUserShellEnvironment();
+		} catch (error) {
+			this._logService.error(`${LOG_PREFIX} Unable to resolve shell environment; using inherited environment`, error);
+		}
+		const environment = { ...inheritedEnvironment, ...shellEnvironment };
+		const path = environment.PATH || '';
+		// Match Remote Containers' macOS fallback when shell resolution leaves Docker off PATH.
+		if (platform === 'darwin' && !/(^|:)\/usr\/local\/bin(:|$)/i.test(path)) {
+			environment.PATH = path ? `${path}:/usr/local/bin` : '/usr/local/bin';
+			this._logService.trace(`${LOG_PREFIX} Adding /usr/local/bin to PATH for macOS Docker discovery`);
+		}
+		return environment;
+	}
+
+	protected async _resolveDevContainerEnvironment(): Promise<typeof process.env> {
+		const environment = await this._resolveShellEnvironment();
+		const path = await this._resolveCertificatesFile(environment);
+		return path ? { ...environment, NODE_EXTRA_CA_CERTS: path } : environment;
+	}
+
+	/** Matches Remote Containers: a supplied bundle is used as-is; otherwise system roots are written once when enabled. */
+	protected _resolveCertificatesFile(environment: typeof process.env): Promise<string | undefined> {
+		this._certificatesFile ??= this._doResolveCertificatesFile(environment);
+		return this._certificatesFile;
+	}
+
+	private async _doResolveCertificatesFile(environment: typeof process.env): Promise<string | undefined> {
+		if (environment.NODE_EXTRA_CA_CERTS && await this._isFile(environment.NODE_EXTRA_CA_CERTS)) {
+			return environment.NODE_EXTRA_CA_CERTS;
+		}
+		if (!this._useSystemCertificates()) {
+			return undefined;
+		}
+		const certificates = await this._requestService.loadCertificates();
+		return certificates.length ? this._writeCertificatesFile(certificates) : undefined;
+	}
+
+	protected async _isFile(path: string): Promise<boolean> {
+		try {
+			return (await stat(path)).isFile();
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === 'ENOENT' || code === 'ENOTDIR') {
+				return false;
+			}
+			throw error;
+		}
+	}
+
+	protected async _writeCertificatesFile(certificates: readonly string[]): Promise<string | undefined> {
+		const directory = this._getCertificatesDirectory();
+		await prepareOwnerOnlyDirectory(directory);
+		return writeCertificatesFile(certificates, directory, this._logService);
+	}
+
+	protected _getCertificatesDirectory(): string {
+		const owner = process.getuid?.().toString()
+			?? createHash('sha256').update(this._environmentService.userDataPath).digest('hex').slice(0, 12);
+		return join(this._environmentService.tmpDir.fsPath, `vscode-dev-container-${owner}`);
+	}
+
+	protected _reportOutput(connectionId: string, data: string): void {
+		this._onDidOutput.fire({ connectionId, data });
+	}
+
+	isDockerAvailable(): Promise<boolean> {
+		return this._resolveDockerExecutable().then(executable => executable !== undefined);
+	}
+
+	async listFolderContainers(): Promise<readonly IDevContainerHostFolderContainer[]> {
+		return (await this._listFolderContainers()).map(container => ({ folder: URI.file(container.workspaceFolder).toString(), running: container.running }));
+	}
+
+	private async _listFolderContainers(): Promise<readonly { readonly workspaceFolder: string; readonly running: boolean }[]> {
+		if (!await this.isDockerAvailable()) {
+			return [];
+		}
+		// A stalled Docker engine must not keep the caller waiting.
+		const tokenSource = new CancellationTokenSource();
+		const timer = setTimeout(() => tokenSource.cancel(), DevContainerFolderContainersLookupTimeoutMs);
+		try {
+			const result = await this._runDocker(['ps', '--all', '--filter', 'label=devcontainer.local_folder', '--filter', 'label=devcontainer.config_file', '--format', devContainerFolderContainerFormat], tokenSource.token);
+			if (result.code !== 0) {
+				throw new Error(`Cannot list Docker containers (exit ${result.code}): ${result.stderr}`);
+			}
+			return parseDevContainerFolderContainers(result.stdout, process.platform);
+		} finally {
+			clearTimeout(timer);
+			tokenSource.dispose();
+		}
+	}
+
+	/**
+	 * Whether the container that `up` reuses for the folder and its selected configuration file runs. Another
+	 * configuration file's container may run while that one is stopped, and `up` would start it.
+	 */
+	private async _isFolderContainerRunning(workspaceFolder: string, configuration: Promise<string>, token: CancellationToken): Promise<boolean> {
+		const { configPath } = parseDevContainerSandboxConfiguration(await configuration);
+		const idLabels = getDefaultDevContainerIdLabels(process.platform, workspaceFolder, configPath);
+		const result = await this._runDocker(['ps', '-a', '--format', '{{.State}}', ...idLabels.flatMap(label => ['--filter', `label=${label}`])], token);
+		if (result.code !== 0) {
+			throw new Error(`Cannot list Docker containers (exit ${result.code}): ${result.stderr}`);
+		}
+		const states = result.stdout.split(/\r?\n/).filter(state => state.trim());
+		return states.length > 0 && states.every(isDevContainerRunning);
+	}
+
+	async stopContainer(source: DevContainerAgentHostSource): Promise<boolean> {
+		return this._containerOperations.queue(getSourceKey(source), () => this._changeContainerState(source, 'stop'));
+	}
+
+	async hasEnvironmentVolume(environmentId: string): Promise<boolean> {
+		if (!await this.isDockerAvailable()) {
+			return false;
+		}
+		// A stalled Docker engine must not keep the caller's connection waiting.
+		const tokenSource = new CancellationTokenSource();
+		const timer = setTimeout(() => tokenSource.cancel(), DevContainerEnvironmentVolumeLookupTimeoutMs);
+		try {
+			return await hasDevContainerEnvironmentVolume(environmentId, args => this._runDocker(args, tokenSource.token));
+		} catch (error) {
+			// For example, the Docker engine is not running or did not answer in time.
+			this._logService.trace(`${LOG_PREFIX} Could not list the volumes of environment ${environmentId}`, error);
+			return false;
+		} finally {
+			clearTimeout(timer);
+			tokenSource.dispose();
+		}
+	}
+
+	async removeContainer(source: DevContainerAgentHostSource): Promise<boolean> {
+		if (typeof source !== 'string' && hasKey(source, { environmentId: true })) {
+			const environmentId = source.environmentId;
+			return this._containerOperations.queue(getSourceKey(source), () => this._removeEnvironment(environmentId));
+		}
+		return this._containerOperations.queue(getSourceKey(source), () => this._changeContainerState(source, 'rm'));
+	}
+
+	/** Deletes an environment on request, including its workspace volume, even while other windows use it. */
+	private async _removeEnvironment(environmentId: string): Promise<boolean> {
+		const key = getSourceKey({ environmentId });
+		// Connections queued behind this removal must not recreate the environment, unless the removal fails and the client keeps it.
+		this._removedEnvironments.add(key);
+		try {
+			const connectionIds = [...this._connectionWorkspaces]
+				.filter(([, workspace]) => workspace === key)
+				.map(([connectionId]) => connectionId);
+			// Other clients' relays are closed on their behalf, so they learn it rather than wait for their requests to time out.
+			for (const connectionId of connectionIds) {
+				this._closeConnection(connectionId);
+			}
+			await removeDevContainerEnvironment(environmentId, this._getEnvironmentCacheDirectory(environmentId), args => this._runDocker(args));
+		} catch (error) {
+			this._removedEnvironments.delete(key);
+			throw error;
+		}
+		this._containerIds.delete(key);
+		return true;
+	}
+
+	private async _changeContainerState(source: DevContainerAgentHostSource, operation: 'stop' | 'rm'): Promise<boolean> {
+		const workspaceKey = getSourceKey(source);
+		const containerId = this._containerIds.get(workspaceKey);
+		if (!containerId) {
+			return true;
+		}
+		const sessionIds = await this._findContainerSessionIds(containerId);
+		const foreignSessionIds = sessionIds.filter(sessionId => sessionId !== this._telemetryService.sessionId);
+		if (foreignSessionIds.length > 0) {
+			this._logService.info(`${LOG_PREFIX} Skipping container ${operation === 'rm' ? 'removal' : 'stop'} for ${workspaceKey}: ${foreignSessionIds.length} other VS Code session(s) are active.`);
+			return false;
+		}
+		this._suspendedWorkspaces.add(workspaceKey);
+		const connectionIds = [...this._connectionWorkspaces]
+			.filter(([, workspace]) => workspace === workspaceKey)
+			.map(([connectionId]) => connectionId);
+		await Promise.all(connectionIds.map(connectionId => this.disconnect(connectionId)));
+		const args = operation === 'rm' ? ['rm', '--force', containerId] : ['stop', containerId];
+		const result = await this._runDocker(args);
+		if (result.code !== 0 && !/No such container/i.test(result.stderr)) {
+			throw new Error(localize('devContainerAgentHost.containerLifecycleFailed', "Docker failed to {0} Dev Container '{1}' (exit {2}): {3}", operation === 'rm' ? 'remove' : 'stop', containerId, result.code, result.stderr.trim()));
+		}
+		if (operation === 'rm' || /No such container/i.test(result.stderr)) {
+			this._containerIds.delete(workspaceKey);
+		}
+		return true;
+	}
+
+	private async _findContainerSessionIds(containerId: string): Promise<readonly string[]> {
+		const script = `for env in /proc/[0-9]*/environ; do [ -r "$env" ] || continue; tr '\\0' '\\n' < "$env" 2>/dev/null | sed -n 's/^${VSCODE_REMOTE_CONTAINERS_SESSION_ENV}=//p'; done`;
+		const result = await this._runDocker(['exec', containerId, '/bin/sh', '-c', script]);
+		if (result.code !== 0) {
+			if (/is not running|No such container/i.test(result.stderr)) {
+				return [];
+			}
+			throw new Error(localize('devContainerAgentHost.containerSessionCheckFailed', "Unable to check active Hermes-IDE sessions in Dev Container '{0}' (exit {1}): {2}", containerId, result.code, result.stderr.trim()));
+		}
+		return [...new Set(result.stdout.split('\n').map(value => value.trim()).filter(value => value.length > 0))];
+	}
+
+	protected async _runDocker(args: readonly string[], token: CancellationToken = CancellationToken.None): Promise<{ stdout: string; stderr: string; code: number }> {
+		const executable = await this._resolveDockerExecutable();
+		if (!executable) {
+			throw new Error(localize('devContainerAgentHost.dockerUnavailable', "Docker is not available."));
+		}
+		const environment = await this._resolveShellEnvironment();
+		return this._runLocalCommand(executable, args, environment, token);
+	}
+
+	private _resolveDockerExecutable(): Promise<string | undefined> {
+		const path = this._getDockerPath();
+		if (this._dockerExecutable?.path !== path) {
+			this._dockerExecutable = {
+				path,
+				executable: this._resolveShellEnvironment().then(environment => findExecutable(path, undefined, undefined, environment)),
+			};
+		}
+		return this._dockerExecutable.executable;
+	}
+
+	protected _getDockerPath(): string {
+		return 'docker';
+	}
+
+	protected _spawnDevContainer(
+		args: readonly string[],
+		environment: NodeJS.ProcessEnv,
+	): ChildProcessWithoutNullStreams {
+		const dockerPath = this._getDockerPath();
+		const dockerArgs = dockerPath !== 'docker' ? ['--docker-path', dockerPath] : [];
+		return spawn(process.execPath, [getDevContainerCliPath(), args[0], ...dockerArgs, ...args.slice(1)], {
+			stdio: ['pipe', 'pipe', 'pipe'],
+			env: this._getDevContainerSpawnEnvironment(environment),
+		});
+	}
+
+	protected _getDevContainerSpawnEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+		const spawnEnvironment: NodeJS.ProcessEnv = { ...environment, ELECTRON_RUN_AS_NODE: '1' };
+		delete spawnEnvironment.NODE_OPTIONS;
+		delete spawnEnvironment.VSCODE_INSPECTOR_OPTIONS;
+		return spawnEnvironment;
+	}
+
+	async relaySend(connectionId: string, message: string): Promise<void> {
+		const relay = this._connections.get(connectionId);
+		if (!relay) {
+			throw new Error(`Dev Container Agent Host connection '${connectionId}' is not available.`);
+		}
+		relay.send(message);
+	}
+
+	async disconnect(connectionId: string): Promise<void> {
+		this._disconnect(connectionId);
+	}
+
+	private _disconnect(connectionId: string): void {
+		this._connectionTokenSources.get(connectionId)?.cancel();
+		this._connectionStores.deleteAndDispose(connectionId);
+		this._connections.deleteAndDispose(connectionId);
+	}
+
+	/** Disconnects a relay, which `_disconnect` does silently, and reports that it closed. */
+	private _closeConnection(connectionId: string): void {
+		const connected = this._connections.has(connectionId);
+		this._disconnect(connectionId);
+		if (connected) {
+			this._onDidRelayClose.fire(connectionId);
+			this._onDidCloseConnection.fire(connectionId);
+		}
+	}
+
+	override dispose(): void {
+		for (const tokenSource of this._connectionTokenSources.values()) {
+			tokenSource.cancel();
+		}
+		super.dispose();
+	}
+}
+
+/** Shared-process adapter that preserves the desktop's shell and certificate settings. */
+export class DevContainerAgentHostMainService extends DevContainerAgentHostService {
+	constructor(
+		@ILogService private readonly _mainLogService: ILogService,
+		@IProductService productService: IProductService,
+		@ITelemetryService telemetryService: ITelemetryService,
+		@IConfigurationService private readonly _configurationService: IConfigurationService,
+		@INativeEnvironmentService private readonly _nativeEnvironmentService: INativeEnvironmentService,
+		@IRequestService requestService: IRequestService,
+		@IGitHubService gitHubService: IGitHubService,
+	) {
+		super(_mainLogService, productService, telemetryService, _nativeEnvironmentService, requestService, gitHubService);
+	}
+
+	override async isDockerAvailable(): Promise<boolean> {
+		// The renderer can observe setting changes before the shared process reloads them.
+		await this._configurationService.reloadConfiguration();
+		return super.isDockerAvailable();
+	}
+
+	protected override _resolveUserShellEnvironment(): Promise<typeof process.env> {
+		return getResolvedShellEnv(this._configurationService, this._mainLogService, { ...this._nativeEnvironmentService.args, 'force-user-env': true }, process.env);
+	}
+
+	protected override _useSystemCertificates(): boolean {
+		return this._configurationService.getValue<boolean>('http.systemCertificates') !== false;
+	}
+
+	protected override _getDockerPath(): string {
+		return this._configurationService.getValue<string>('dev.containers.dockerPath') || 'docker';
+	}
+
+	protected override async _sharesClientNetwork(token: CancellationToken): Promise<boolean> {
+		try {
+			const environment = await this._resolveShellEnvironment();
+			if (environment.VSCODE_DOCKER_HOST) {
+				return false;
+			}
+			// Docker resolves DOCKER_HOST before DOCKER_CONTEXT and the active context.
+			let host = environment.DOCKER_HOST;
+			if (!host) {
+				const result = await this._runDocker(['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], token);
+				if (result.code !== 0 || !result.stdout.trim()) {
+					this._mainLogService.warn(`${LOG_PREFIX} Cannot determine whether Docker is local; treating it as remote`, result.stderr);
+					return false;
+				}
+				host = result.stdout.trim();
+			}
+			return host.startsWith('unix://') || host.startsWith('npipe://');
+		} catch (error) {
+			if (isCancellationError(error)) {
+				throw error;
+			}
+			this._mainLogService.warn(`${LOG_PREFIX} Cannot determine whether Docker is local; treating it as remote`, getErrorMessage(error));
+			return false;
+		}
+	}
+}
+
+/** Standalone hosts inherit the environment of their SSH, tunnel, or CLI launcher. */
+export class RemoteDevContainerAgentHostService extends DevContainerAgentHostService {
+	constructor(
+		@ILogService private readonly _remoteLogService: ILogService,
+		@IProductService productService: IProductService,
+		@ITelemetryService telemetryService: ITelemetryService,
+		@INativeEnvironmentService private readonly _remoteEnvironmentService: INativeEnvironmentService,
+		@IRequestService private readonly _remoteRequestService: IRequestService,
+		@IGitHubService gitHubService: IGitHubService,
+	) {
+		super(_remoteLogService, productService, telemetryService, _remoteEnvironmentService, _remoteRequestService, gitHubService);
+	}
+
+	protected override _resolveUserShellEnvironment(): Promise<typeof process.env> {
+		return Promise.resolve(process.env);
+	}
+
+	/**
+	 * Refreshes Copilot's shared bundle before each CLI run. Agent Host roots include its `NODE_EXTRA_CA_CERTS` file;
+	 * native roots are loaded once and client roots once per connection.
+	 */
+	protected override async _resolveCertificatesFile(): Promise<string | undefined> {
+		try {
+			return await writeUserDataCertificatesFile(await this._remoteRequestService.loadCertificates(), this._remoteEnvironmentService.userDataPath, this._remoteLogService);
+		} catch (error) {
+			this._remoteLogService.warn(`${LOG_PREFIX} Failed to configure CA certificates for the Dev Container CLI`, getErrorMessage(error));
+			return undefined;
+		}
+	}
+}
+
+export function getDevContainerCliPath(): string {
+	return join(getAppNodeModulesUri().fsPath, '@devcontainers', 'cli', 'devcontainer.js');
+}
+
+export function parseDevContainerUpResult(output: string): IDevContainerUpResult | undefined {
+	const lines = output.trim().split('\n').reverse();
+	for (const line of lines) {
+		try {
+			const value: unknown = JSON.parse(line);
+			const { content, error } = devContainerUpResultValidator.validate(value);
+			if (!error) {
+				return {
+					containerId: content.containerId,
+					remoteWorkspaceFolder: content.remoteWorkspaceFolder,
+					...(content.remoteUser ? { remoteUser: content.remoteUser } : {}),
+				};
+			}
+		} catch {
+			// Continue scanning earlier output lines.
+		}
+	}
+	return undefined;
+}
+
+/** Whether `run-user-commands` output ends in a success result. */
+function parseDevContainerUserCommandsResult(output: string): true | undefined {
+	return output.trim().split('\n').reverse().some(line => {
+		try {
+			return !devContainerUserCommandsResultValidator.validate(JSON.parse(line)).error;
+		} catch {
+			return false;
+		}
+	}) || undefined;
+}
+
+/** The error result a failed Dev Container CLI command wrote to stdout. */
+function parseDevContainerErrorResult(stdout: string): { readonly description?: string; readonly message?: string } | undefined {
+	for (const line of stdout.trim().split('\n').reverse()) {
+		try {
+			const { content, error } = devContainerErrorResultValidator.validate(JSON.parse(line));
+			if (!error) {
+				return content;
+			}
+		} catch {
+			// Continue scanning earlier output lines.
+		}
+	}
+	return undefined;
+}
+
+/** A failed Dev Container CLI command's error result and Docker daemon error, or its stderr, for telemetry. */
+export function getDevContainerCliErrorMessage(stdout: string, stderr: string, values?: IDevContainerStateErrorValues): string | undefined {
+	const result = parseDevContainerErrorResult(stdout);
+	// Docker daemon errors, e.g., for invalid mounts, only appear in the logs.
+	const daemonError = stderr.split('\n').reverse().find(line => line.includes('Error response from daemon:'));
+	const parts = result
+		? [result.description, result.message, daemonError?.substring(daemonError.indexOf('Error response from daemon:'))]
+		: [stderr];
+	return sanitizeDevContainerStateErrorMessage(parts, values);
+}
+
+export function parseDevContainerMounts(output: string): readonly IDevContainerMount[] {
+	let value: unknown;
+	try {
+		value = JSON.parse(output);
+	} catch (error) {
+		throw new Error(localize('devContainerAgentHost.invalidMountJson', "Unable to parse Docker mount information: {0}", getErrorMessage(error)));
+	}
+	const { content, error } = devContainerMountsValidator.validate(value);
+	if (error) {
+		throw new Error(localize('devContainerAgentHost.invalidMounts', "Docker returned invalid mount information: {0}", error.message));
+	}
+	return content;
+}
+
+/**
+ * Reads the containers listed with {@link devContainerFolderContainerFormat} and keeps those whose id labels are the
+ * defaults for their folder and one of its default configuration files, which a connection with the folder's path
+ * reuses. Others would get a container of their own: for example, Dev Containers labels a WSL folder's container with
+ * the folder's Windows UNC path and its configuration file's Linux path. A folder runs if any of its containers runs.
+ */
+export function parseDevContainerFolderContainers(output: string, platform: string): { readonly workspaceFolder: string; readonly running: boolean }[] {
+	const path = platform === 'win32' ? win32 : posix;
+	const folders = new Map<string, boolean>();
+	for (const line of output.split(/\r?\n/)) {
+		let value: unknown;
+		try {
+			value = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!Array.isArray(value) || value.length !== 3 || !value.every(item => typeof item === 'string')) {
+			continue;
+		}
+		const [workspaceFolder, configFile, state]: string[] = value;
+		const labels = [`devcontainer.local_folder=${workspaceFolder}`, `devcontainer.config_file=${configFile}`];
+		const usesDefaults = !!workspaceFolder && path.isAbsolute(workspaceFolder)
+			&& [path.join(workspaceFolder, '.devcontainer', 'devcontainer.json'), path.join(workspaceFolder, '.devcontainer.json')]
+				.some(defaultConfigFile => equals(getDefaultDevContainerIdLabels(platform, workspaceFolder, defaultConfigFile), labels));
+		if (usesDefaults) {
+			folders.set(workspaceFolder, folders.get(workspaceFolder) || state.trim().toLowerCase() === 'running');
+		}
+	}
+	return [...folders].map(([workspaceFolder, running]) => ({ workspaceFolder, running }));
+}
+
+function findContainingBindMount(mounts: readonly IDevContainerMount[], path: string): IDevContainerMount | undefined {
+	let result: IDevContainerMount | undefined;
+	for (const mount of mounts) {
+		const relativePath = posix.relative(mount.Destination, path);
+		const containsPath = relativePath === '' || (!relativePath.startsWith(`..${posix.sep}`) && relativePath !== '..' && !posix.isAbsolute(relativePath));
+		if (mount.Type === 'bind' && containsPath && (!result || mount.Destination.length > result.Destination.length)) {
+			result = mount;
+		}
+	}
+	return result;
+}

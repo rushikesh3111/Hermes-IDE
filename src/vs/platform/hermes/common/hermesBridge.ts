@@ -1,0 +1,71 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { Event } from '../../../base/common/event.js';
+import { createDecorator } from '../../instantiation/common/instantiation.js';
+
+export const HERMES_BRIDGE_CHANNEL_NAME = 'hermesBridge';
+
+export const IHermesBridgeService = createDecorator<IHermesBridgeService>('hermesBridgeService');
+
+/**
+ * Neutral engine identifier exposed to the UI; upstream provider details remain internal.
+ */
+export type HermesModelEngine = 'primary' | 'secondary';
+
+export interface IHermesBridgeModel {
+	readonly id: string;
+	readonly name: string;
+	readonly contextLength: number;
+	readonly isFree: boolean;
+	readonly supportsTools: boolean;
+}
+
+export interface IHermesBridgeError {
+	readonly engine: HermesModelEngine;
+	readonly code: number;
+	readonly message: string;
+	readonly isRateLimit: boolean;
+}
+
+export interface IHermesBridgeConfig {
+	readonly engine?: HermesModelEngine;
+	readonly apiKey?: string;
+	readonly preferredPort?: number;
+	readonly bindHost?: string;
+	readonly freeOnly?: boolean;
+}
+
+export interface IHermesGatewayEventMsg {
+	readonly type: string;
+	readonly sessionId: string;
+	readonly payload: Record<string, unknown>;
+}
+
+export interface IHermesCommandResult {
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly exitCode: number;
+}
+
+export interface IHermesBridgeService {
+	readonly _serviceBrand: undefined;
+
+	readonly onDidModelsChange: Event<readonly IHermesBridgeModel[]>;
+	readonly onDidProviderError: Event<IHermesBridgeError>;
+	readonly onDidGatewayEvent: Event<IHermesGatewayEventMsg>;
+	readonly onDidGatewayClose: Event<string | undefined>;
+
+	getBridgeUrl(): Promise<string>;
+	getEngine(): Promise<HermesModelEngine>;
+	listModels(forceRefresh?: boolean): Promise<readonly IHermesBridgeModel[]>;
+	configure(config: IHermesBridgeConfig): Promise<void>;
+	runCommand(cwd: string, command: string): Promise<IHermesCommandResult>;
+
+	gatewayConnect(url: string, authToken?: string): Promise<void>;
+	gatewayDisconnect(): Promise<void>;
+	gatewayRequest(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}
+
