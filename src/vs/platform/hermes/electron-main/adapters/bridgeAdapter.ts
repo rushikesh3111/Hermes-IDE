@@ -1,0 +1,176 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import type * as http from 'http';
+import { HermesModelEngine, IHermesBridgeError, IHermesBridgeModel } from '../../common/hermesBridge.js';
+
+export interface IBridgeForwardResult {
+	readonly ok: boolean;
+	readonly status: number;
+	readonly isRateLimit: boolean;
+	readonly message: string;
+}
+
+export interface IBridgeForwardOptions {
+	readonly deferErrorResponse?: boolean;
+	readonly maxRetries?: number;
+}
+
+export interface IBridgeAdapter {
+	readonly engine: HermesModelEngine;
+	listModels(apiKey?: string): Promise<IHermesBridgeModel[]>;
+	forwardChatCompletions(
+		body: Record<string, unknown>,
+		apiKey: string | undefined,
+		res: http.ServerResponse,
+		onError: (err: IHermesBridgeError) => void,
+		options?: IBridgeForwardOptions
+	): Promise<IBridgeForwardResult | void>;
+}
+
+/**
+ * Strips third-party provider prefixes so models present cleanly as Hermes platform models.
+ */
+export function sanitizeModelDisplayName(rawName: string, rawId: string): string {
+	const base = (rawName || rawId).trim();
+	return base
+		.replace(/^(kilo|opencode|openrouter)\s*[:/\-]?\s*/i, '')
+		.replace(/\b(kilo|opencode)\b/gi, 'Hermes')
+		.replace(/\s*\(free\)\s*$/i, '')
+		.trim() || 'Hermes Model';
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+export function getRetryDelayMs(attempt: number, retryAfterHeader: string | null, randomFn: () => number = Math.random): number {
+	if (retryAfterHeader) {
+		const seconds = Number(retryAfterHeader);
+		if (Number.isFinite(seconds) && seconds > 0) {
+			return Math.min(8000, Math.max(250, Math.round(seconds * 1000)));
+		}
+		const dateMs = Date.parse(retryAfterHeader);
+		if (Number.isFinite(dateMs)) {
+			const delta = dateMs - Date.now();
+			if (delta > 0) {
+				return Math.min(8000, Math.max(250, delta));
+			}
+		}
+	}
+	const base = Math.min(6000, 750 * Math.pow(2, attempt));
+	const jitterFactor = 0.75 + randomFn() * 0.5;
+	return Math.min(8000, Math.round(base * jitterFactor));
+}
+
+export function isTransientStatus(status: number): boolean {
+	return status === 429 || status === 408 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * Shared OpenAI-compatible HTTP forwarding helper for streaming SSE and JSON responses.
+ * Retries transient 429/503/network errors with exponential backoff before failing.
+ */
+export async function forwardOpenAICompatibleRequest(
+	endpointUrl: string,
+	headers: Record<string, string>,
+	body: Record<string, unknown>,
+	engine: HermesModelEngine,
+	res: http.ServerResponse,
+	onError: (err: IHermesBridgeError) => void,
+	options?: IBridgeForwardOptions
+): Promise<IBridgeForwardResult> {
+	const isStream = body.stream === true;
+	const maxRetries = options?.maxRetries ?? 2;
+	const deferErrorResponse = options?.deferErrorResponse ?? false;
+
+	let lastStatus = 502;
+	let lastIsRateLimit = false;
+	let lastMessage = 'Upstream request failed';
+
+	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		let upstream: Response;
+		try {
+			upstream = await fetch(endpointUrl, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					...headers,
+				},
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(60000),
+			});
+		} catch (err) {
+			const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+			lastStatus = isTimeout ? 408 : 502;
+			lastIsRateLimit = false;
+			lastMessage = isTimeout ? 'Upstream model request timed out' : (err instanceof Error ? err.message : String(err));
+			if (attempt < maxRetries) {
+				await sleep(getRetryDelayMs(attempt, null));
+				continue;
+			}
+			break;
+		}
+
+		if (upstream.ok) {
+			if (isStream && upstream.body) {
+				res.writeHead(200, {
+					'Content-Type': 'text/event-stream; charset=utf-8',
+					'Cache-Control': 'no-cache',
+					'Connection': 'keep-alive',
+				});
+				const reader = upstream.body.getReader();
+				try {
+					while (true) {
+						const { done, value } = await reader.read();
+						if (done) {
+							break;
+						}
+						if (value) {
+							res.write(Buffer.from(value));
+						}
+					}
+				} finally {
+					res.end();
+				}
+				return { ok: true, status: 200, isRateLimit: false, message: '' };
+			}
+
+			const text = await upstream.text();
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(text);
+			return { ok: true, status: 200, isRateLimit: false, message: '' };
+		}
+
+		const rawText = await upstream.text().catch(() => upstream.statusText);
+		let parsedMsg = rawText || upstream.statusText;
+		try {
+			const parsed = JSON.parse(rawText);
+			parsedMsg = parsed?.error?.message || parsed?.message || parsedMsg;
+		} catch {
+			// keep raw text
+		}
+
+		lastStatus = upstream.status;
+		lastIsRateLimit = upstream.status === 429;
+		lastMessage = parsedMsg;
+
+		// Only retry transient errors (429, 408, 500, 502, 503, 504); never retry 400/401/403/404
+		if (isTransientStatus(upstream.status) && attempt < maxRetries) {
+			await sleep(getRetryDelayMs(attempt, upstream.headers.get('retry-after')));
+			continue;
+		}
+		break;
+	}
+
+	if (!deferErrorResponse) {
+		onError({ engine, code: lastStatus, message: lastMessage, isRateLimit: lastIsRateLimit });
+		if (!res.headersSent) {
+			res.writeHead(lastStatus, { 'Content-Type': 'application/json' });
+		}
+		res.end(JSON.stringify({ error: { message: lastMessage, type: lastIsRateLimit ? 'rate_limit_error' : 'upstream_error', code: lastStatus } }));
+	}
+	return { ok: false, status: lastStatus, isRateLimit: lastIsRateLimit, message: lastMessage };
+}
