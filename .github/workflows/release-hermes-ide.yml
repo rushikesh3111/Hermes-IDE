@@ -1,0 +1,212 @@
+name: Release Hermes-IDE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (.deb, .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js from .nvmrc
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.16.0
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxkbfile-dev libsecret-1-dev libkrb5-dev fakeroot
+
+      - name: Install dependencies
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Linux x64 package
+        run: |
+          pnpm run gulp vscode-linux-x64-min
+          cp README.md CONTRIBUTING.md SECURITY.md ../VSCode-linux-x64/
+          cp -r docs ../VSCode-linux-x64/docs
+          mkdir -p ../VSCode-linux-x64/resources/bin /tmp/hermes-engine-dl
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz" -o /tmp/hermes-engine-dl/engine.tar.gz
+          echo "47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057  /tmp/hermes-engine-dl/engine.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/hermes-engine-dl/engine.tar.gz -C /tmp/hermes-engine-dl
+          ENGINE_BIN=$(find /tmp/hermes-engine-dl -type f -name "opencode" | head -n 1)
+          test -n "$ENGINE_BIN"
+          cp "$ENGINE_BIN" ../VSCode-linux-x64/resources/bin/hermes-engine
+          chmod +x ../VSCode-linux-x64/resources/bin/hermes-engine
+          rm -rf /tmp/hermes-engine-dl
+
+      - name: Build .deb installer and .tar.gz archive
+        run: |
+          mkdir -p release-artifacts
+          tar -czf release-artifacts/Hermes-IDE-linux-x64.tar.gz -C ../ VSCode-linux-x64
+          STAGE=/tmp/hermes-deb-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/share/hermes-ide" "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/usr/share/pixmaps"
+          cp -a ../VSCode-linux-x64/. "$STAGE/usr/share/hermes-ide/"
+          chmod 4755 "$STAGE/usr/share/hermes-ide/chrome-sandbox"
+          ln -sf /usr/share/hermes-ide/bin/hermes-ide "$STAGE/usr/bin/hermes-ide"
+          cp resources/linux/code.png "$STAGE/usr/share/pixmaps/hermes-ide.png"
+          sed -e 's/@@NAME_LONG@@/Hermes IDE/g' \
+              -e 's|@@EXEC@@|/usr/share/hermes-ide/hermes-ide|g' \
+              -e 's/@@ICON@@/hermes-ide/g' \
+              -e 's/@@DESKTOP_NAME@@/Hermes IDE/g' \
+              -e 's/@@NAME@@/hermes-ide/g' \
+              resources/linux/code.desktop > "$STAGE/usr/share/applications/hermes-ide.desktop"
+          printf 'Package: hermes-ide\nVersion: 1.0.0\nSection: devel\nPriority: optional\nArchitecture: amd64\nMaintainer: Hermes-IDE <dev@hermes-ide.local>\nDescription: Hermes-IDE — AI-Native Code Editor powered by Hermes Agent\n' > "$STAGE/DEBIAN/control"
+          dpkg-deb --build "$STAGE" release-artifacts/Hermes-IDE-linux-amd64.deb
+          rm -rf "$STAGE"
+          test -s release-artifacts/Hermes-IDE-linux-x64.tar.gz
+          test -s release-artifacts/Hermes-IDE-linux-amd64.deb
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-ide-linux
+          path: release-artifacts/*
+
+  build-windows:
+    name: Build Windows (.exe, .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js from .nvmrc
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.16.0
+
+      - name: Install dependencies
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows x64 package & Inno Setup installer
+        shell: pwsh
+        run: |
+          pnpm run gulp vscode-win32-x64-min
+          Copy-Item README.md, CONTRIBUTING.md, SECURITY.md -Destination ..\VSCode-win32-x64\
+          Copy-Item docs -Destination ..\VSCode-win32-x64\docs -Recurse -Force
+          New-Item -ItemType Directory -Force -Path ..\VSCode-win32-x64\resources\bin, $env:TEMP\hermes-engine-dl | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-windows-x64.zip" -OutFile "$env:TEMP\hermes-engine-dl\engine.zip"
+          $hash = (Get-FileHash -Path "$env:TEMP\hermes-engine-dl\engine.zip" -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "fa31c9ec0bac7611ab12699ef8e2fc4c173fb95ac977b09b189b255b8f559bcc") { throw "SHA256 mismatch: $hash" }
+          Expand-Archive -Path "$env:TEMP\hermes-engine-dl\engine.zip" -DestinationPath "$env:TEMP\hermes-engine-dl\extracted" -Force
+          $engineBin = Get-ChildItem -Path "$env:TEMP\hermes-engine-dl\extracted" -Recurse -Filter "opencode.exe" | Select-Object -First 1
+          if (-not $engineBin) { throw "Failed to locate opencode.exe in archive" }
+          Copy-Item $engineBin.FullName -Destination ..\VSCode-win32-x64\resources\bin\hermes-engine.exe -Force
+          Remove-Item -Recurse -Force "$env:TEMP\hermes-engine-dl"
+          pnpm run gulp vscode-win32-x64-user-setup
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Compress-Archive -Path ..\VSCode-win32-x64\* -DestinationPath release-artifacts\Hermes-IDE-win32-x64.zip
+          Get-ChildItem -Path .build\win32-x64 -Recurse -Filter *.exe | Select-Object -First 1 | Copy-Item -Destination release-artifacts\Hermes-IDE-win32-x64-Setup.exe
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-ide-windows
+          path: release-artifacts/*
+
+  build-macos:
+    name: Build macOS (.dmg, .zip)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js from .nvmrc
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.16.0
+
+      - name: Install dependencies
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build macOS package
+        run: pnpm run gulp vscode-darwin-${{ matrix.arch }}-min
+
+      - name: Create .dmg and .zip installers
+        run: |
+          mkdir -p release-artifacts
+          APP_DIR="../VSCode-darwin-${{ matrix.arch }}"
+          APP_PATH=$(find "$APP_DIR" -maxdepth 1 -name '*.app' | head -n 1)
+          cp README.md CONTRIBUTING.md SECURITY.md "$APP_PATH/Contents/Resources/app/"
+          cp -r docs "$APP_PATH/Contents/Resources/app/docs"
+          mkdir -p "$APP_PATH/Contents/Resources/bin" /tmp/hermes-engine-dl
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-darwin-${{ matrix.arch }}.zip" -o /tmp/hermes-engine-dl/engine.zip
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            EXPECTED_SHA="c0be3f34dde2fdcb31b25120f303c6ed5b69b828f16e5e0fbecff21a882adda1"
+          else
+            EXPECTED_SHA="39aabb10005059f80f007a119a33405dcd46325300993eb6cbcc961c7243dd31"
+          fi
+          echo "${EXPECTED_SHA}  /tmp/hermes-engine-dl/engine.zip" | shasum -a 256 -c -
+          unzip -q /tmp/hermes-engine-dl/engine.zip -d /tmp/hermes-engine-dl/extracted
+          ENGINE_BIN=$(find /tmp/hermes-engine-dl/extracted -type f -name "opencode" | head -n 1)
+          test -n "$ENGINE_BIN"
+          cp "$ENGINE_BIN" "$APP_PATH/Contents/Resources/bin/hermes-engine"
+          chmod +x "$APP_PATH/Contents/Resources/bin/hermes-engine"
+          rm -rf /tmp/hermes-engine-dl
+          hdiutil create -volname "Hermes IDE" -srcfolder "$APP_PATH" -ov -format UDZO "release-artifacts/Hermes-IDE-darwin-${{ matrix.arch }}.dmg"
+          ditto -c -k --keepParent "$APP_PATH" "release-artifacts/Hermes-IDE-darwin-${{ matrix.arch }}.zip"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-ide-macos-${{ matrix.arch }}
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Hermes-IDE ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            all-artifacts/**/*
+
