@@ -339,6 +339,7 @@ export async function executeWorkspaceTool(
 				if (!(await fileService.exists(parent))) {
 					await fileService.createFolder(parent);
 				}
+				await assertWorkspacePath(fileService, root, target);
 				await fileService.writeFile(target, VSBuffer.fromString(content));
 				return { output: `Created/updated file: ${relPath} (${content.length} bytes)` };
 			}
@@ -381,6 +382,7 @@ export async function executeWorkspaceTool(
 					};
 				}
 
+				await assertWorkspacePath(fileService, root, target);
 				await fileService.writeFile(target, VSBuffer.fromString(updated));
 				return { output: `Edited file: ${relPath}` };
 			}
@@ -432,6 +434,7 @@ export async function executeWorkspaceTool(
 					};
 				}
 
+				await assertWorkspacePath(fileService, root, target);
 				await fileService.del(target, { recursive: true });
 				return { output: `Deleted: ${relPath}` };
 			}
