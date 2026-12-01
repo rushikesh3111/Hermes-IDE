@@ -318,6 +318,7 @@ export async function executeWorkspaceTool(
 						if (!(await fileService.exists(parent))) {
 							await fileService.createFolder(parent);
 						}
+						await assertWorkspacePath(fileService, root, target);
 						await fileService.writeFile(target, VSBuffer.fromString(content));
 					};
 
@@ -366,6 +367,7 @@ export async function executeWorkspaceTool(
 						if (currentContent !== existing) {
 							throw new Error(`Conflict: "${relPath}" was modified externally while awaiting approval. Original file preserved.`);
 						}
+						await assertWorkspacePath(fileService, root, target);
 						await fileService.writeFile(target, VSBuffer.fromString(updated));
 					};
 					const pendingChange = reviewContext.activityService.addPendingChange(
@@ -418,6 +420,7 @@ export async function executeWorkspaceTool(
 								throw new Error(`Conflict: "${relPath}" was modified externally while awaiting approval. Original file preserved.`);
 							}
 						}
+						await assertWorkspacePath(fileService, root, target);
 						await fileService.del(target, { recursive: true });
 					};
 					const pendingChange = reviewContext.activityService.addPendingChange(
