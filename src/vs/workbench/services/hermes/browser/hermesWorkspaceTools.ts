@@ -156,6 +156,55 @@ function resolveWorkspaceUri(rawPath: string | undefined, root: URI): URI {
 	return target;
 }
 
+/**
+ * Enforce the workspace boundary after filesystem symlinks have been resolved.
+ * Lexical URI checks alone are insufficient when a directory inside the workspace
+ * points to a location outside it. Resolve the nearest existing ancestor so new
+ * files are also checked through symlinked parent directories.
+ */
+async function assertWorkspacePath(fileService: IFileService, root: URI, target: URI): Promise<void> {
+	if (root.scheme !== 'file') {
+		return;
+	}
+
+	const realRoot = await fileService.realpath(root);
+	if (!realRoot) {
+		throw new Error('Access denied: Hermes-IDE could not verify the real workspace path.');
+	}
+
+	let existing = target;
+	const missingSegments: string[] = [];
+	while (!(await fileService.exists(existing))) {
+		const parent = dirname(existing);
+		if (parent.toString() === existing.toString()) {
+			throw new Error('Access denied: could not resolve a safe parent directory for this workspace path.');
+		}
+		const segment = existing.path.slice(parent.path.length).replace(/^\\/+/, '');
+		if (!segment) {
+			throw new Error('Access denied: could not resolve a safe parent directory for this workspace path.');
+		}
+		missingSegments.unshift(segment);
+		existing = parent;
+	}
+
+	const realExisting = await fileService.realpath(existing);
+	if (!realExisting) {
+		throw new Error('Access denied: Hermes-IDE could not verify this path against filesystem symlinks.');
+	}
+
+	const realTarget = missingSegments.reduce((base, segment) => joinPath(base, segment), realExisting);
+	const relative = relativePath(realRoot, realTarget);
+	if (relative === undefined || relative === '..' || relative.startsWith('../') || relative.startsWith('..\\\\')) {
+		throw new Error(`Access denied: "${target.fsPath}" resolves outside the opened workspace through a symbolic link.`);
+	}
+}
+
+async function resolveWorkspaceUriWithinWorkspace(rawPath: string | undefined, root: URI, fileService: IFileService): Promise<URI> {
+	const target = resolveWorkspaceUri(rawPath, root);
+	await assertWorkspacePath(fileService, root, target);
+	return target;
+}
+
 export async function buildWorkspaceSystemPrompt(
 	workspaceService: IWorkspaceContextService,
 	fileService: IFileService,
@@ -216,7 +265,7 @@ export async function executeWorkspaceTool(
 	try {
 		switch (name) {
 			case 'list_dir': {
-				const target = resolveWorkspaceUri(typeof args.path === 'string' ? args.path : '.', root);
+				const target = await resolveWorkspaceUriWithinWorkspace(typeof args.path === 'string' ? args.path : '.', root, fileService);
 				const stat = await fileService.resolve(target);
 				if (!stat.isDirectory) {
 					return { output: `${target.fsPath} is a file, not a directory.`, isError: true };
@@ -230,7 +279,7 @@ export async function executeWorkspaceTool(
 
 			case 'read_file': {
 				const rawPath = String(args.path ?? '');
-				const target = resolveWorkspaceUri(rawPath, root);
+				const target = await resolveWorkspaceUriWithinWorkspace(rawPath, root, fileService);
 				const content = await fileService.readFile(target);
 				const lines = content.value.toString().split(/\r?\n/);
 				const start = typeof args.startLine === 'number' && args.startLine > 0 ? Math.floor(args.startLine) : 1;
@@ -242,7 +291,7 @@ export async function executeWorkspaceTool(
 			case 'create_file': {
 				const rawPath = String(args.path ?? '');
 				const content = String(args.content ?? '');
-				const target = resolveWorkspaceUri(rawPath, root);
+				const target = await resolveWorkspaceUriWithinWorkspace(rawPath, root, fileService);
 				const relPath = relativePath(root, target) ?? target.fsPath;
 
 				if (reviewContext) {
@@ -251,6 +300,7 @@ export async function executeWorkspaceTool(
 					const originalContent = existsNow ? (await fileService.readFile(target)).value.toString() : '';
 
 					const applyWrite = async () => {
+						await assertWorkspacePath(fileService, root, target);
 						const stillExists = await fileService.exists(target);
 						if (!existsNow && stillExists) {
 							throw new Error(`Conflict: "${relPath}" was created externally while awaiting approval. Original file preserved.`);
@@ -297,7 +347,7 @@ export async function executeWorkspaceTool(
 				const rawPath = String(args.path ?? '');
 				const targetText = String(args.target ?? '');
 				const replacement = String(args.replacement ?? '');
-				const target = resolveWorkspaceUri(rawPath, root);
+				const target = await resolveWorkspaceUriWithinWorkspace(rawPath, root, fileService);
 				const relPath = relativePath(root, target) ?? target.fsPath;
 				const existing = (await fileService.readFile(target)).value.toString();
 				if (!targetText || !existing.includes(targetText)) {
@@ -307,6 +357,7 @@ export async function executeWorkspaceTool(
 
 				if (reviewContext) {
 					const applyEdit = async () => {
+						await assertWorkspacePath(fileService, root, target);
 						if (!(await fileService.exists(target))) {
 							throw new Error(`Conflict: "${relPath}" was deleted externally while awaiting approval.`);
 						}
@@ -336,7 +387,7 @@ export async function executeWorkspaceTool(
 
 			case 'delete_file': {
 				const rawPath = String(args.path ?? '');
-				const target = resolveWorkspaceUri(rawPath, root);
+				const target = await resolveWorkspaceUriWithinWorkspace(rawPath, root, fileService);
 				const relPath = relativePath(root, target) ?? target.fsPath;
 				if (target.toString() === root.toString()) {
 					return { output: 'Cannot delete the workspace root directory.', isError: true };
@@ -355,6 +406,7 @@ export async function executeWorkspaceTool(
 						// ignore
 					}
 					const applyDelete = async () => {
+						await assertWorkspacePath(fileService, root, target);
 						if (!(await fileService.exists(target))) {
 							throw new Error(`Conflict: "${relPath}" no longer exists on disk.`);
 						}
@@ -389,7 +441,7 @@ export async function executeWorkspaceTool(
 				if (!query) {
 					return { output: 'Search query cannot be empty.', isError: true };
 				}
-				const startDir = resolveWorkspaceUri(typeof args.path === 'string' ? args.path : '.', root);
+				const startDir = await resolveWorkspaceUriWithinWorkspace(typeof args.path === 'string' ? args.path : '.', root, fileService);
 				const matches: string[] = [];
 				const walk = async (dir: URI, depth: number) => {
 					if (depth > 6 || matches.length >= 50) {
@@ -402,10 +454,16 @@ export async function executeWorkspaceTool(
 						}
 						if (child.isDirectory) {
 							if (!IGNORED_DIRS.has(child.name)) {
-								await walk(child.resource, depth + 1);
+								try {
+									await assertWorkspacePath(fileService, root, child.resource);
+									await walk(child.resource, depth + 1);
+								} catch {
+									// Never traverse a symlink that escapes the opened workspace.
+								}
 							}
 						} else {
 							try {
+								await assertWorkspacePath(fileService, root, child.resource);
 								const stat = await fileService.stat(child.resource);
 								if (stat.size > 512 * 1024) {
 									continue;
