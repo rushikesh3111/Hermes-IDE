@@ -68,6 +68,13 @@ export interface IHermesCommandResult {
 	readonly exitCode: number;
 }
 
+export interface IHermesStagedCommandFile {
+	readonly filePath: string;
+	readonly operation: 'create' | 'edit' | 'delete' | 'rename';
+	readonly content: string;
+	readonly renameTo?: string;
+}
+
 export interface IHermesHttpResponse<T = unknown> {
 	readonly status: number;
 	readonly ok: boolean;
@@ -97,6 +104,7 @@ export interface IHermesBridgeService {
 	listModels(forceRefresh?: boolean): Promise<readonly IHermesBridgeModel[]>;
 	configure(config: IHermesBridgeConfig): Promise<void>;
 	runCommand(cwd: string, command: string): Promise<IHermesCommandResult>;
+	runCommandInStagedOverlay(cwd: string, command: string, stagedFiles: readonly IHermesStagedCommandFile[]): Promise<IHermesCommandResult>;
 	resolveSafeWorkspacePath(workspaceRoot: string, targetPath: string): Promise<IHermesSafePathResult>;
 
 	gatewayConnect(url: string, authToken?: string): Promise<void>;

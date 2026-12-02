@@ -56,7 +56,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 		@INotificationService private readonly notificationService: INotificationService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
-		this._register(this.ecosystemService.onDidChangeConnectors(() => this.render()));
+		this._register(this.ecosystemService.onDidChangeConnectors(() => this.renderContent()));
 	}
 
 	protected override renderBody(container: HTMLElement): void {
@@ -64,10 +64,25 @@ export class HermesConnectorsViewPane extends ViewPane {
 		const body = dom.append(container, dom.$('div'));
 		body.style.cssText = 'display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:12px;';
 		this._bodyEl = body;
-		this.render();
+		this.renderContent();
 	}
 
-	private render(): void {
+	protected override layoutBody(height: number, width: number): void {
+		super.layoutBody(height, width);
+		if (this._bodyEl) {
+			this._bodyEl.style.height = `${height}px`;
+			this._bodyEl.style.width = `${width}px`;
+		}
+	}
+
+	override setVisible(visible: boolean): void {
+		super.setVisible(visible);
+		if (visible && this.ecosystemService.isConnected && this.ecosystemService.connectors.length === 0 && !this.ecosystemService.connectorsLoading) {
+			this.ecosystemService.refreshConnectors(false).catch(() => undefined);
+		}
+	}
+
+	private renderContent(): void {
 		if (!this._bodyEl) {
 			return;
 		}
@@ -275,7 +290,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 			mkBtn(conn.requiredEnv.length > 0 ? 'Configure & Connect' : 'Install', true, () => {
 				if (conn.requiredEnv.length > 0) {
 					this._configuringConnector = conn;
-					this.render();
+					this.renderContent();
 				} else {
 					run('install', async () => {
 						await this.ecosystemService.installConnector(conn.name);
@@ -322,7 +337,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 		backBtn.textContent = '← Cancel';
 		backBtn.addEventListener('click', () => {
 			this._configuringConnector = undefined;
-			this.render();
+			this.renderContent();
 		});
 		const title = dom.append(header, dom.$('span'));
 		title.style.cssText = 'font-weight:600;';
@@ -369,7 +384,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 				await this.ecosystemService.installConnector(conn.name, env);
 				this._configuringConnector = undefined;
 				this.notificationService.info(`Connector '${conn.name}' installed and configured.`);
-				this.render();
+				this.renderContent();
 			} catch (err) {
 				this.notificationService.error(err instanceof Error ? err.message : String(err));
 				submitBtn.disabled = false;
@@ -386,6 +401,8 @@ const HERMES_CONNECTORS_CONTAINER = Registry.as<IViewContainersRegistry>(ViewCon
 	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [HERMES_CONNECTORS_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: true }]),
 	storageId: HERMES_CONNECTORS_CONTAINER_ID,
 	hideIfEmpty: false,
+	rejectAddedViews: true,
+	alwaysUseContainerInfo: true,
 	order: 7,
 	windowEnablement: WindowEnablement.Both,
 }, ViewContainerLocation.Sidebar, { doNotRegisterOpenCommand: false });
@@ -394,8 +411,8 @@ Registry.as<IViewsRegistry>(ViewContainerExtensions.ViewsRegistry).registerViews
 	id: HERMES_CONNECTORS_VIEW_ID,
 	name: localize2('hermesConnectorsView', "Hermes Connectors"),
 	containerIcon: hermesConnectorsIcon,
-	canToggleVisibility: true,
-	canMoveView: true,
+	canToggleVisibility: false,
+	canMoveView: false,
 	ctorDescriptor: new SyncDescriptor(HermesConnectorsViewPane),
 	windowEnablement: WindowEnablement.Both,
 }], HERMES_CONNECTORS_CONTAINER);

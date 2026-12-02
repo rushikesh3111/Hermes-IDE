@@ -73,6 +73,15 @@ export interface IHermesSkillCreationEvent {
 	updatedAt: number;
 }
 
+export type HermesPlanStepStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'approval_required';
+
+export interface IHermesPlanStep {
+	readonly id: string;
+	readonly title: string;
+	status: HermesPlanStepStatus;
+	detail?: string;
+}
+
 export interface IHermesActivityTask {
 	readonly id: string;
 	readonly title: string;
@@ -83,11 +92,12 @@ export interface IHermesActivityTask {
 	completedAt?: number;
 	summary?: string;
 	readonly steps: IHermesActivityStep[];
+	planSteps?: IHermesPlanStep[];
 	readonly skillUsages: IHermesSkillUsageEvent[];
 	readonly skillCreations: IHermesSkillCreationEvent[];
 }
 
-export type HermesPendingChangeOp = 'create' | 'edit' | 'delete' | 'command';
+export type HermesPendingChangeOp = 'create' | 'edit' | 'delete' | 'rename' | 'command';
 export type HermesPendingChangeStatus = 'pending' | 'approved' | 'rejected';
 
 export interface IDiffLine {
@@ -99,19 +109,29 @@ export interface IDiffLine {
 
 export interface IHermesPendingChange {
 	readonly id: string;
-	readonly taskId: string;
-	readonly filePath: string;
-	readonly operation: HermesPendingChangeOp;
+	taskId: string;
+	filePath: string;
+	operation: HermesPendingChangeOp;
+	renameTo?: string;
 	readonly originalContent: string;
-	readonly proposedContent: string;
-	readonly diffLines: readonly IDiffLine[];
-	readonly addedCount: number;
-	readonly removedCount: number;
+	proposedContent: string;
+	diffLines: readonly IDiffLine[];
+	addedCount: number;
+	removedCount: number;
 	status: HermesPendingChangeStatus;
 	readonly createdAt: number;
 	resolvedAt?: number;
 	error?: string;
 	resultOutput?: string;
+}
+
+export interface IHermesStagedOverlayEntry {
+	readonly id: string;
+	readonly filePath: string;
+	readonly operation: 'create' | 'edit' | 'delete' | 'rename';
+	readonly originalContent: string;
+	readonly proposedContent: string;
+	readonly renameTo?: string;
 }
 
 export interface IHermesActivityService {
@@ -125,6 +145,8 @@ export interface IHermesActivityService {
 
 	startTask(title: string, modelId: string, onCancel?: () => void): string;
 	setTaskPhase(taskId: string, phase: HermesActivityPhase): void;
+	setTaskPlan(taskId: string, steps: readonly IHermesPlanStep[]): void;
+	updatePlanStep(taskId: string, stepId: string, status: HermesPlanStepStatus, detail?: string): void;
 	addStep(taskId: string, kind: HermesActivityStepKind, label: string, options?: { detail?: string; filePath?: string }): string;
 	completeStep(taskId: string, stepId: string, detail?: string): void;
 	failStep(taskId: string, stepId: string, detail?: string): void;
@@ -133,6 +155,23 @@ export interface IHermesActivityService {
 	completeTask(taskId: string, status: Exclude<HermesActivityStatus, 'running'>, summary?: string): void;
 	cancelActiveTask(): void;
 	clearHistory(): void;
+
+	stageFileChange(
+		taskId: string,
+		filePath: string,
+		operation: 'create' | 'edit' | 'delete' | 'rename',
+		originalContent: string,
+		proposedContent: string,
+		applyFn: () => Promise<string | void>,
+		options?: { renameTo?: string; rejectFn?: () => Promise<void> | void }
+	): IHermesPendingChange;
+	getStagedFile(filePath: string): IHermesPendingChange | undefined;
+	getPendingFileChanges(taskId?: string): readonly IHermesPendingChange[];
+	getStagedOverlaySnapshot(): readonly IHermesStagedOverlayEntry[];
+	restorePendingChange(
+		entry: Pick<IHermesPendingChange, 'id' | 'taskId' | 'filePath' | 'operation' | 'renameTo' | 'originalContent' | 'proposedContent' | 'createdAt'>,
+		applyFn: () => Promise<string | void>
+	): IHermesPendingChange;
 
 	addPendingChange(
 		taskId: string,
@@ -290,6 +329,26 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		}
 	}
 
+	setTaskPlan(taskId: string, steps: readonly IHermesPlanStep[]): void {
+		const task = this._tasks.find(t => t.id === taskId);
+		if (task) {
+			task.planSteps = steps.map(s => ({ ...s }));
+			this._onDidChangeActivity.fire();
+		}
+	}
+
+	updatePlanStep(taskId: string, stepId: string, status: HermesPlanStepStatus, detail?: string): void {
+		const task = this._tasks.find(t => t.id === taskId);
+		const step = task?.planSteps?.find(s => s.id === stepId);
+		if (step) {
+			step.status = status;
+			if (detail !== undefined) {
+				step.detail = detail;
+			}
+			this._onDidChangeActivity.fire();
+		}
+	}
+
 	addStep(taskId: string, kind: HermesActivityStepKind, label: string, options?: { detail?: string; filePath?: string }): string {
 		const task = this._tasks.find(t => t.id === taskId);
 		const stepId = `step-${this._seq++}`;
@@ -424,6 +483,150 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		const cb = this._cancelCallbacks.get(active.id);
 		cb?.();
 		this.completeTask(active.id, 'cancelled', 'Stopped by user');
+	}
+
+	private normalizeStagedPath(filePath: string): string {
+		return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+	}
+
+	getStagedFile(filePath: string): IHermesPendingChange | undefined {
+		const norm = this.normalizeStagedPath(filePath);
+		return this._pendingChanges.find(c =>
+			c.status === 'pending'
+			&& c.operation !== 'command'
+			&& (this.normalizeStagedPath(c.filePath) === norm || (c.renameTo && this.normalizeStagedPath(c.renameTo) === norm))
+		);
+	}
+
+	getPendingFileChanges(taskId?: string): readonly IHermesPendingChange[] {
+		return this._pendingChanges.filter(c =>
+			c.status === 'pending'
+			&& c.operation !== 'command'
+			&& (!taskId || c.taskId === taskId)
+		);
+	}
+
+	getStagedOverlaySnapshot(): readonly IHermesStagedOverlayEntry[] {
+		return this._pendingChanges
+			.filter((c): c is IHermesPendingChange & { operation: 'create' | 'edit' | 'delete' | 'rename' } =>
+				c.status === 'pending' && c.operation !== 'command'
+			)
+			.map(c => ({
+				id: c.id,
+				filePath: c.filePath,
+				operation: c.operation,
+				originalContent: c.originalContent,
+				proposedContent: c.proposedContent,
+				renameTo: c.renameTo,
+			}));
+	}
+
+	stageFileChange(
+		taskId: string,
+		filePath: string,
+		operation: 'create' | 'edit' | 'delete' | 'rename',
+		originalContent: string,
+		proposedContent: string,
+		applyFn: () => Promise<string | void>,
+		options?: { renameTo?: string; rejectFn?: () => Promise<void> | void }
+	): IHermesPendingChange {
+		const norm = this.normalizeStagedPath(filePath);
+		const existing = this._pendingChanges.find(c =>
+			c.status === 'pending'
+			&& c.operation !== 'command'
+			&& (this.normalizeStagedPath(c.filePath) === norm || (c.renameTo && this.normalizeStagedPath(c.renameTo) === norm))
+		);
+
+		if (existing) {
+			// Accumulate multiple modifications onto the same staged entry against its original baseline
+			if (existing.operation === 'create' && operation === 'delete') {
+				// Creating then deleting a new file in the same staging session cancels out
+				this._pendingChanges.splice(this._pendingChanges.indexOf(existing), 1);
+				this._applyCallbacks.delete(existing.id);
+				this._rejectCallbacks.delete(existing.id);
+				this._onDidChangeActivity.fire();
+				return existing;
+			}
+			if (existing.operation !== 'create') {
+				existing.operation = operation;
+			}
+			existing.taskId = taskId;
+			if (options?.renameTo) {
+				existing.renameTo = options.renameTo;
+			}
+			existing.proposedContent = proposedContent;
+			const diff = computeLineDiff(existing.originalContent, proposedContent);
+			existing.diffLines = diff.diffLines;
+			existing.addedCount = diff.addedCount;
+			existing.removedCount = diff.removedCount;
+			this._applyCallbacks.set(existing.id, applyFn);
+			if (options?.rejectFn) {
+				this._rejectCallbacks.set(existing.id, options.rejectFn);
+			}
+			this._onDidChangeActivity.fire();
+			return existing;
+		}
+
+		const id = `change-${this._seq++}`;
+		const { diffLines, addedCount, removedCount } = computeLineDiff(originalContent, proposedContent);
+		const change: IHermesPendingChange = {
+			id,
+			taskId,
+			filePath: norm,
+			operation,
+			renameTo: options?.renameTo ? this.normalizeStagedPath(options.renameTo) : undefined,
+			originalContent,
+			proposedContent,
+			diffLines,
+			addedCount,
+			removedCount,
+			status: 'pending',
+			createdAt: Date.now(),
+		};
+		this._pendingChanges.unshift(change);
+		if (this._pendingChanges.length > 50) {
+			const removed = this._pendingChanges.pop();
+			if (removed) {
+				this._applyCallbacks.delete(removed.id);
+				this._rejectCallbacks.delete(removed.id);
+			}
+		}
+		this._applyCallbacks.set(id, applyFn);
+		if (options?.rejectFn) {
+			this._rejectCallbacks.set(id, options.rejectFn);
+		}
+		this._onDidChangeActivity.fire();
+		return change;
+	}
+
+	restorePendingChange(
+		entry: Pick<IHermesPendingChange, 'id' | 'taskId' | 'filePath' | 'operation' | 'renameTo' | 'originalContent' | 'proposedContent' | 'createdAt'>,
+		applyFn: () => Promise<string | void>
+	): IHermesPendingChange {
+		const existing = this._pendingChanges.find(c => c.id === entry.id);
+		if (existing) {
+			this._applyCallbacks.set(existing.id, applyFn);
+			return existing;
+		}
+		const { diffLines, addedCount, removedCount } = computeLineDiff(entry.originalContent, entry.proposedContent);
+		const change: IHermesPendingChange = {
+			id: entry.id,
+			taskId: entry.taskId,
+			filePath: entry.filePath,
+			operation: entry.operation,
+			renameTo: entry.renameTo,
+			originalContent: entry.originalContent,
+			proposedContent: entry.proposedContent,
+			diffLines,
+			addedCount,
+			removedCount,
+			status: 'pending',
+			createdAt: entry.createdAt,
+		};
+		this._pendingChanges.push(change);
+		this._applyCallbacks.set(change.id, applyFn);
+		this._onDidChangeActivity.fire();
+		return change;
 	}
 
 	addPendingChange(

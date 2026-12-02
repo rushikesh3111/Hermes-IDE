@@ -10,6 +10,7 @@ import { IFileService } from '../../../../platform/files/common/files.js';
 import { IHermesBridgeService } from '../../../../platform/hermes/common/hermesBridge.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IHermesActivityService, IHermesPendingChange } from './hermesActivityService.js';
+import { extractCommandRule, ISerializedStagedChange } from './hermesWorkflowService.js';
 
 export interface IOpenAIToolDefinition {
 	readonly type: 'function';
@@ -247,10 +248,90 @@ export async function buildWorkspaceSystemPrompt(
 	].join('\n');
 }
 
+export interface IHermesToolApprovalRequest {
+	readonly category: 'command' | 'delete' | 'external';
+	readonly title: string;
+	readonly commandOrOperation: string;
+	readonly reason: string;
+	readonly cwd: string;
+	readonly ruleKey: string;
+}
+
+export interface IHermesToolExecutionContext {
+	readonly activityService: IHermesActivityService;
+	readonly taskId: string;
+	readonly requestApproval?: (req: IHermesToolApprovalRequest) => Promise<{ approved: boolean; feedback?: string }>;
+}
+
 export interface IWorkspaceToolResult {
 	readonly output: string;
 	readonly isError?: boolean;
 	readonly pendingChange?: IHermesPendingChange;
+}
+
+export function buildApplyFnForStagedChange(
+	entry: Pick<ISerializedStagedChange, 'filePath' | 'operation' | 'renameTo' | 'originalContent' | 'proposedContent'>,
+	root: URI,
+	fileService: IFileService,
+	bridgeService: IHermesBridgeService | undefined,
+): () => Promise<string | void> {
+	return async () => {
+		const revalidated = await resolveSafeWorkspaceUri(entry.filePath, root, bridgeService);
+		const stillExists = await fileService.exists(revalidated);
+
+		if (entry.operation === 'create') {
+			if (stillExists) {
+				throw new Error(`Conflict: "${entry.filePath}" was created externally while awaiting approval. Original file preserved.`);
+			}
+			const parent = dirname(revalidated);
+			if (!(await fileService.exists(parent))) {
+				await fileService.createFolder(parent);
+			}
+			await fileService.writeFile(revalidated, VSBuffer.fromString(entry.proposedContent));
+			return;
+		}
+
+		if (entry.operation === 'delete') {
+			if (!stillExists) {
+				throw new Error(`Conflict: "${entry.filePath}" no longer exists on disk.`);
+			}
+			const stat = await fileService.stat(revalidated);
+			if (!stat.isDirectory) {
+				const currentContent = (await fileService.readFile(revalidated)).value.toString();
+				if (currentContent !== entry.originalContent) {
+					throw new Error(`Conflict: "${entry.filePath}" was modified externally while awaiting approval. Original file preserved.`);
+				}
+			}
+			await fileService.del(revalidated, { recursive: true });
+			return;
+		}
+
+		if (entry.operation === 'rename' && entry.renameTo) {
+			if (!stillExists) {
+				throw new Error(`Conflict: "${entry.filePath}" no longer exists on disk.`);
+			}
+			const dest = await resolveSafeWorkspaceUri(entry.renameTo, root, bridgeService);
+			if (await fileService.exists(dest)) {
+				throw new Error(`Conflict: "${entry.renameTo}" already exists on disk.`);
+			}
+			const parent = dirname(dest);
+			if (!(await fileService.exists(parent))) {
+				await fileService.createFolder(parent);
+			}
+			await fileService.move(revalidated, dest, false);
+			return;
+		}
+
+		// edit
+		if (!stillExists) {
+			throw new Error(`Conflict: "${entry.filePath}" was deleted externally while awaiting approval.`);
+		}
+		const currentContent = (await fileService.readFile(revalidated)).value.toString();
+		if (currentContent !== entry.originalContent) {
+			throw new Error(`Conflict: "${entry.filePath}" was modified externally while awaiting approval. Original file preserved.`);
+		}
+		await fileService.writeFile(revalidated, VSBuffer.fromString(entry.proposedContent));
+	};
 }
 
 export async function executeWorkspaceTool(
@@ -259,7 +340,7 @@ export async function executeWorkspaceTool(
 	workspaceService: IWorkspaceContextService,
 	fileService: IFileService,
 	bridgeService: IHermesBridgeService | undefined,
-	reviewContext?: { activityService: IHermesActivityService; taskId: string },
+	reviewContext?: IHermesToolExecutionContext,
 ): Promise<IWorkspaceToolResult> {
 	const root = getWorkspaceRoot(workspaceService);
 	if (!root) {
@@ -284,8 +365,15 @@ export async function executeWorkspaceTool(
 			case 'read_file': {
 				const rawPath = String(args.path ?? '');
 				const target = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
-				const content = await fileService.readFile(target);
-				const lines = content.value.toString().split(/\r?\n/);
+				const relPath = relativePath(root, target) ?? target.fsPath;
+				const staged = reviewContext?.activityService.getStagedFile(relPath);
+				if (staged?.operation === 'delete') {
+					return { output: `File "${relPath}" is currently staged for deletion.`, isError: true };
+				}
+				const rawText = staged
+					? staged.proposedContent
+					: (await fileService.readFile(target)).value.toString();
+				const lines = rawText.split(/\r?\n/);
 				const start = typeof args.startLine === 'number' && args.startLine > 0 ? Math.floor(args.startLine) : 1;
 				const end = typeof args.endLine === 'number' && args.endLine >= start ? Math.floor(args.endLine) : Math.min(lines.length, start + 399);
 				const slice = lines.slice(start - 1, end).map((line, i) => `${start + i}: ${line}`);
@@ -299,33 +387,23 @@ export async function executeWorkspaceTool(
 				const relPath = relativePath(root, target) ?? target.fsPath;
 
 				if (reviewContext) {
+					const existingStaged = reviewContext.activityService.getStagedFile(relPath);
 					const existsNow = await fileService.exists(target);
-					const op: 'create' | 'edit' = existsNow ? 'edit' : 'create';
-					const originalContent = existsNow ? (await fileService.readFile(target)).value.toString() : '';
+					const op: 'create' | 'edit' = existingStaged
+						? (existingStaged.operation === 'create' ? 'create' : 'edit')
+						: (existsNow ? 'edit' : 'create');
+					const originalContent = existingStaged
+						? existingStaged.originalContent
+						: (existsNow ? (await fileService.readFile(target)).value.toString() : '');
 
-					const applyWrite = async () => {
-						const revalidated = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
-						const stillExists = await fileService.exists(revalidated);
-						if (!existsNow && stillExists) {
-							throw new Error(`Conflict: "${relPath}" was created externally while awaiting approval. Original file preserved.`);
-						}
-						if (existsNow) {
-							if (!stillExists) {
-								throw new Error(`Conflict: "${relPath}" was deleted externally while awaiting approval.`);
-							}
-							const currentContent = (await fileService.readFile(revalidated)).value.toString();
-							if (currentContent !== originalContent) {
-								throw new Error(`Conflict: "${relPath}" was modified externally while awaiting approval. Original file preserved.`);
-							}
-						}
-						const parent = dirname(revalidated);
-						if (!(await fileService.exists(parent))) {
-							await fileService.createFolder(parent);
-						}
-						await fileService.writeFile(revalidated, VSBuffer.fromString(content));
-					};
+					const applyWrite = buildApplyFnForStagedChange(
+						{ filePath: relPath, operation: op, originalContent, proposedContent: content },
+						root,
+						fileService,
+						bridgeService,
+					);
 
-					const pendingChange = reviewContext.activityService.addPendingChange(
+					const pendingChange = reviewContext.activityService.stageFileChange(
 						reviewContext.taskId,
 						relPath,
 						op,
@@ -334,7 +412,7 @@ export async function executeWorkspaceTool(
 						applyWrite
 					);
 					return {
-						output: `Proposed ${op} for ${relPath} (+${pendingChange.addedCount} / -${pendingChange.removedCount} lines) — awaiting user approval in Hermes Activity panel.`,
+						output: `Staged ${op} for ${relPath} (+${pendingChange.addedCount} / -${pendingChange.removedCount} lines). Original workspace file is unchanged until user approval.`,
 						pendingChange,
 					};
 				}
@@ -353,34 +431,37 @@ export async function executeWorkspaceTool(
 				const replacement = String(args.replacement ?? '');
 				const target = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
 				const relPath = relativePath(root, target) ?? target.fsPath;
-				const existing = (await fileService.readFile(target)).value.toString();
-				if (!targetText || !existing.includes(targetText)) {
+				const existingStaged = reviewContext?.activityService.getStagedFile(relPath);
+				if (existingStaged?.operation === 'delete') {
+					return { output: `Cannot edit "${relPath}" because it is staged for deletion.`, isError: true };
+				}
+				const currentEffective = existingStaged
+					? existingStaged.proposedContent
+					: (await fileService.readFile(target)).value.toString();
+				const diskBaseline = existingStaged ? existingStaged.originalContent : currentEffective;
+				if (!targetText || !currentEffective.includes(targetText)) {
 					return { output: `Target text not found in ${rawPath}. Read the file first to get exact text.`, isError: true };
 				}
-				const updated = existing.replace(targetText, replacement);
+				const updated = currentEffective.replace(targetText, replacement);
 
 				if (reviewContext) {
-					const applyEdit = async () => {
-						const revalidated = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
-						if (!(await fileService.exists(revalidated))) {
-							throw new Error(`Conflict: "${relPath}" was deleted externally while awaiting approval.`);
-						}
-						const currentContent = (await fileService.readFile(revalidated)).value.toString();
-						if (currentContent !== existing) {
-							throw new Error(`Conflict: "${relPath}" was modified externally while awaiting approval. Original file preserved.`);
-						}
-						await fileService.writeFile(revalidated, VSBuffer.fromString(updated));
-					};
-					const pendingChange = reviewContext.activityService.addPendingChange(
+					const op: 'create' | 'edit' = existingStaged?.operation === 'create' ? 'create' : 'edit';
+					const applyEdit = buildApplyFnForStagedChange(
+						{ filePath: relPath, operation: op, originalContent: diskBaseline, proposedContent: updated },
+						root,
+						fileService,
+						bridgeService,
+					);
+					const pendingChange = reviewContext.activityService.stageFileChange(
 						reviewContext.taskId,
 						relPath,
-						'edit',
-						existing,
+						op,
+						diskBaseline,
 						updated,
 						applyEdit
 					);
 					return {
-						output: `Proposed edit for ${relPath} (+${pendingChange.addedCount} / -${pendingChange.removedCount} lines) — awaiting user approval in Hermes Activity panel.`,
+						output: `Staged edit for ${relPath} (+${pendingChange.addedCount} / -${pendingChange.removedCount} lines). Original workspace file is unchanged until user approval.`,
 						pendingChange,
 					};
 				}
@@ -397,32 +478,45 @@ export async function executeWorkspaceTool(
 					return { output: 'Cannot delete the workspace root directory.', isError: true };
 				}
 
-				if (reviewContext) {
-					let originalContent = '';
-					let isDirectory = false;
-					try {
-						const stat = await fileService.stat(target);
-						isDirectory = stat.isDirectory;
-						if (!isDirectory) {
-							originalContent = (await fileService.readFile(target)).value.toString();
-						}
-					} catch {
-						// ignore
+				if (reviewContext?.requestApproval) {
+					const decision = await reviewContext.requestApproval({
+						category: 'delete',
+						title: `Delete ${relPath}`,
+						commandOrOperation: `delete_file: ${relPath}`,
+						reason: `Agent wants to stage deletion of "${relPath}".`,
+						cwd: root.fsPath,
+						ruleKey: `delete:${relPath}`,
+					});
+					if (!decision.approved) {
+						return {
+							output: decision.feedback
+								? `Deletion of "${relPath}" was rejected by user. User instruction: ${decision.feedback}`
+								: `Deletion of "${relPath}" was rejected by user. Find an alternative approach or ask for instructions.`,
+							isError: true,
+						};
 					}
-					const applyDelete = async () => {
-						const revalidated = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
-						if (!(await fileService.exists(revalidated))) {
-							throw new Error(`Conflict: "${relPath}" no longer exists on disk.`);
-						}
-						if (!isDirectory) {
-							const currentContent = (await fileService.readFile(revalidated)).value.toString();
-							if (currentContent !== originalContent) {
-								throw new Error(`Conflict: "${relPath}" was modified externally while awaiting approval. Original file preserved.`);
+				}
+
+				if (reviewContext) {
+					const existingStaged = reviewContext.activityService.getStagedFile(relPath);
+					let originalContent = existingStaged ? existingStaged.originalContent : '';
+					if (!existingStaged) {
+						try {
+							const stat = await fileService.stat(target);
+							if (!stat.isDirectory) {
+								originalContent = (await fileService.readFile(target)).value.toString();
 							}
+						} catch {
+							// ignore
 						}
-						await fileService.del(revalidated, { recursive: true });
-					};
-					const pendingChange = reviewContext.activityService.addPendingChange(
+					}
+					const applyDelete = buildApplyFnForStagedChange(
+						{ filePath: relPath, operation: 'delete', originalContent, proposedContent: '' },
+						root,
+						fileService,
+						bridgeService,
+					);
+					const pendingChange = reviewContext.activityService.stageFileChange(
 						reviewContext.taskId,
 						relPath,
 						'delete',
@@ -431,7 +525,7 @@ export async function executeWorkspaceTool(
 						applyDelete
 					);
 					return {
-						output: `Proposed deletion of ${relPath} (-${pendingChange.removedCount} lines) — awaiting user approval in Hermes Activity panel.`,
+						output: `Staged deletion of ${relPath} (-${pendingChange.removedCount} lines). Original file remains on disk until user approval.`,
 						pendingChange,
 					};
 				}
@@ -494,35 +588,52 @@ export async function executeWorkspaceTool(
 				if (!bridgeService) {
 					return { output: 'Command execution service is unavailable.', isError: true };
 				}
-				const runCmd = async () => {
-					const res = await bridgeService.runCommand(root.fsPath, command);
-					const parts = [`Exit code: ${res.exitCode}`];
-					if (res.stdout.trim()) {
-						parts.push(`STDOUT:\n${res.stdout.slice(0, 8000)}`);
-					}
-					if (res.stderr.trim()) {
-						parts.push(`STDERR:\n${res.stderr.slice(0, 4000)}`);
-					}
-					return parts.join('\n\n');
-				};
 
-				if (reviewContext) {
-					const pendingChange = reviewContext.activityService.addPendingChange(
-						reviewContext.taskId,
-						command,
-						'command',
-						'',
-						`$ ${command}`,
-						runCmd
-					);
-					return {
-						output: `Proposed terminal command "${command}" — awaiting user approval in Hermes Activity panel before execution.`,
-						pendingChange,
-					};
+				if (reviewContext?.requestApproval) {
+					const decision = await reviewContext.requestApproval({
+						category: 'command',
+						title: extractCommandRule(command),
+						commandOrOperation: command,
+						reason: 'Agent requested terminal command execution in the workspace.',
+						cwd: root.fsPath,
+						ruleKey: extractCommandRule(command),
+					});
+					if (!decision.approved) {
+						return {
+							output: decision.feedback
+								? `Command "${command}" was rejected by user. User instruction: ${decision.feedback}`
+								: `Command "${command}" was rejected by user. Find an alternative approach or ask the user for instructions.`,
+							isError: true,
+						};
+					}
 				}
 
-				const out = await runCmd();
-				return { output: out, isError: !out.startsWith('Exit code: 0') };
+				const stagedSnapshot = reviewContext?.activityService.getStagedOverlaySnapshot() ?? [];
+				const res = stagedSnapshot.length > 0
+					? await bridgeService.runCommandInStagedOverlay(
+						root.fsPath,
+						command,
+						stagedSnapshot.map(s => ({
+							filePath: s.filePath,
+							operation: s.operation,
+							content: s.proposedContent,
+							renameTo: s.renameTo,
+						}))
+					)
+					: await bridgeService.runCommand(root.fsPath, command);
+
+				const parts = [`Exit code: ${res.exitCode}`];
+				if (stagedSnapshot.length > 0) {
+					parts.push(`[Executed against isolated staged overlay (${stagedSnapshot.length} staged file(s)); original workspace files remain untouched]`);
+				}
+				if (res.stdout.trim()) {
+					parts.push(`STDOUT:\n${res.stdout.slice(0, 8000)}`);
+				}
+				if (res.stderr.trim()) {
+					parts.push(`STDERR:\n${res.stderr.slice(0, 4000)}`);
+				}
+				const out = parts.join('\n\n');
+				return { output: out, isError: res.exitCode !== 0 };
 			}
 
 			case 'rename_file': {
@@ -532,38 +643,42 @@ export async function executeWorkspaceTool(
 				const newTarget = await resolveSafeWorkspaceUri(rawNew, root, bridgeService);
 				const oldRel = relativePath(root, oldTarget) ?? oldTarget.fsPath;
 				const newRel = relativePath(root, newTarget) ?? newTarget.fsPath;
-				if (!(await fileService.exists(oldTarget))) {
+				const existingStaged = reviewContext?.activityService.getStagedFile(oldRel);
+				if (!existingStaged && !(await fileService.exists(oldTarget))) {
 					return { output: `Source path does not exist: ${oldRel}`, isError: true };
 				}
 				if (await fileService.exists(newTarget)) {
 					return { output: `Destination already exists: ${newRel}`, isError: true };
 				}
 				if (reviewContext) {
-					const applyRename = async () => {
-						const reOld = await resolveSafeWorkspaceUri(rawOld, root, bridgeService);
-						const reNew = await resolveSafeWorkspaceUri(rawNew, root, bridgeService);
-						if (!(await fileService.exists(reOld))) {
-							throw new Error(`Conflict: "${oldRel}" no longer exists on disk.`);
+					let contentSnapshot = existingStaged?.proposedContent ?? '';
+					if (!existingStaged) {
+						try {
+							const stat = await fileService.stat(oldTarget);
+							if (!stat.isDirectory) {
+								contentSnapshot = (await fileService.readFile(oldTarget)).value.toString();
+							}
+						} catch {
+							// ignore
 						}
-						if (await fileService.exists(reNew)) {
-							throw new Error(`Conflict: "${newRel}" already exists on disk.`);
-						}
-						const parent = dirname(reNew);
-						if (!(await fileService.exists(parent))) {
-							await fileService.createFolder(parent);
-						}
-						await fileService.move(reOld, reNew, false);
-					};
-					const pendingChange = reviewContext.activityService.addPendingChange(
+					}
+					const applyRename = buildApplyFnForStagedChange(
+						{ filePath: oldRel, operation: 'rename', renameTo: newRel, originalContent: contentSnapshot, proposedContent: contentSnapshot },
+						root,
+						fileService,
+						bridgeService,
+					);
+					const pendingChange = reviewContext.activityService.stageFileChange(
 						reviewContext.taskId,
-						`${oldRel} -> ${newRel}`,
-						'edit',
-						`Path: ${oldRel}`,
-						`Path: ${newRel}`,
-						applyRename
+						oldRel,
+						'rename',
+						contentSnapshot,
+						contentSnapshot,
+						applyRename,
+						{ renameTo: newRel }
 					);
 					return {
-						output: `Proposed rename ${oldRel} -> ${newRel} — awaiting user approval in Hermes Activity panel.`,
+						output: `Staged rename ${oldRel} -> ${newRel}. Original workspace file is unchanged until user approval.`,
 						pendingChange,
 					};
 				}
@@ -583,8 +698,15 @@ export async function executeWorkspaceTool(
 				}
 				const target = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
 				const relPath = relativePath(root, target) ?? target.fsPath;
-				const existing = (await fileService.readFile(target)).value.toString();
-				let updated = existing;
+				const existingStaged = reviewContext?.activityService.getStagedFile(relPath);
+				if (existingStaged?.operation === 'delete') {
+					return { output: `Cannot patch "${relPath}" because it is staged for deletion.`, isError: true };
+				}
+				const currentEffective = existingStaged
+					? existingStaged.proposedContent
+					: (await fileService.readFile(target)).value.toString();
+				const diskBaseline = existingStaged ? existingStaged.originalContent : currentEffective;
+				let updated = currentEffective;
 				for (const edit of edits) {
 					const t = String(edit.target ?? '');
 					const r = String(edit.replacement ?? '');
@@ -594,27 +716,23 @@ export async function executeWorkspaceTool(
 					updated = updated.replace(t, r);
 				}
 				if (reviewContext) {
-					const applyPatch = async () => {
-						const revalidated = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
-						if (!(await fileService.exists(revalidated))) {
-							throw new Error(`Conflict: "${relPath}" was deleted externally while awaiting approval.`);
-						}
-						const currentContent = (await fileService.readFile(revalidated)).value.toString();
-						if (currentContent !== existing) {
-							throw new Error(`Conflict: "${relPath}" was modified externally while awaiting approval. Original file preserved.`);
-						}
-						await fileService.writeFile(revalidated, VSBuffer.fromString(updated));
-					};
-					const pendingChange = reviewContext.activityService.addPendingChange(
+					const op: 'create' | 'edit' = existingStaged?.operation === 'create' ? 'create' : 'edit';
+					const applyPatch = buildApplyFnForStagedChange(
+						{ filePath: relPath, operation: op, originalContent: diskBaseline, proposedContent: updated },
+						root,
+						fileService,
+						bridgeService,
+					);
+					const pendingChange = reviewContext.activityService.stageFileChange(
 						reviewContext.taskId,
 						relPath,
-						'edit',
-						existing,
+						op,
+						diskBaseline,
 						updated,
 						applyPatch
 					);
 					return {
-						output: `Proposed patch for ${relPath} (+${pendingChange.addedCount} / -${pendingChange.removedCount} lines) — awaiting user approval in Hermes Activity panel.`,
+						output: `Staged patch for ${relPath} (+${pendingChange.addedCount} / -${pendingChange.removedCount} lines). Original workspace file is unchanged until user approval.`,
 						pendingChange,
 					};
 				}

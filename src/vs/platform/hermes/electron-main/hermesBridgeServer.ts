@@ -37,6 +37,7 @@ export class HermesBridgeServer extends Disposable {
 		private readonly getApiKey: () => string | undefined,
 		private readonly getCachedModels: () => readonly IHermesBridgeModel[],
 		private readonly onProviderError: (err: IHermesBridgeError) => void,
+		private readonly getExtraAllowedTokens?: () => readonly string[],
 	) {
 		super();
 	}
@@ -102,8 +103,14 @@ export class HermesBridgeServer extends Disposable {
 			return false;
 		}
 		const supplied = Buffer.from(auth.slice(7).trim(), 'utf8');
-		const expected = Buffer.from(this._bridgeToken, 'utf8');
-		return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+		const candidates = [this._bridgeToken, ...(this.getExtraAllowedTokens?.() ?? [])].filter(Boolean);
+		for (const candidate of candidates) {
+			const expected = Buffer.from(candidate, 'utf8');
+			if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private checkRateLimit(remoteIp: string): boolean {

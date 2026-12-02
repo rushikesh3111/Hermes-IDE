@@ -35,6 +35,7 @@ type SkillViewMode = 'list' | 'detail' | 'create' | 'edit' | 'import';
 
 export class HermesSkillsViewPane extends ViewPane {
 	private _bodyEl: HTMLElement | undefined;
+	private _listEl: HTMLElement | undefined;
 	private _searchQuery = '';
 	private _filter: SkillFilter = 'all';
 	private _mode: SkillViewMode = 'list';
@@ -63,7 +64,13 @@ export class HermesSkillsViewPane extends ViewPane {
 		@IPaneCompositePartService private readonly paneCompositeService: IPaneCompositePartService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
-		this._register(this.ecosystemService.onDidChangeSkills(() => this.render()));
+		this._register(this.ecosystemService.onDidChangeSkills(() => {
+			if (this._mode === 'list' && this._listEl && this.ecosystemService.isConnected) {
+				this.renderSkillCards(this._listEl);
+			} else {
+				this.renderContent();
+			}
+		}));
 		this._register(this.ecosystemService.onDidRequestOpenSkill(name => {
 			this.paneCompositeService.openPaneComposite(HERMES_SKILLS_CONTAINER_ID, ViewContainerLocation.Sidebar, true)
 				.then(() => this.openSkillByName(name))
@@ -76,7 +83,22 @@ export class HermesSkillsViewPane extends ViewPane {
 		const body = dom.append(container, dom.$('div'));
 		body.style.cssText = 'display:flex;flex-direction:column;height:100%;overflow:hidden;font-size:12px;';
 		this._bodyEl = body;
-		this.render();
+		this.renderContent();
+	}
+
+	protected override layoutBody(height: number, width: number): void {
+		super.layoutBody(height, width);
+		if (this._bodyEl) {
+			this._bodyEl.style.height = `${height}px`;
+			this._bodyEl.style.width = `${width}px`;
+		}
+	}
+
+	override setVisible(visible: boolean): void {
+		super.setVisible(visible);
+		if (visible && this.ecosystemService.isConnected && this.ecosystemService.skills.length === 0 && !this.ecosystemService.skillsLoading) {
+			this.ecosystemService.refreshSkills(false).catch(() => undefined);
+		}
 	}
 
 	private async openSkillByName(name: string): Promise<void> {
@@ -97,7 +119,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		this._detailLoading = true;
 		this._confirmDelete = false;
 		this._mode = 'detail';
-		this.render();
+		this.renderContent();
 
 		try {
 			this._selectedDetail = await this.ecosystemService.getSkillContent(skill.name);
@@ -105,17 +127,18 @@ export class HermesSkillsViewPane extends ViewPane {
 			this._detailError = err instanceof Error ? err.message : String(err);
 		} finally {
 			this._detailLoading = false;
-			this.render();
+			this.renderContent();
 		}
 	}
 
-	private render(): void {
+	private renderContent(): void {
 		if (!this._bodyEl) {
 			return;
 		}
 		dom.clearNode(this._bodyEl);
 
 		if (!this.ecosystemService.isConnected) {
+			this._listEl = undefined;
 			const box = dom.append(this._bodyEl, dom.$('div'));
 			box.style.cssText = 'margin:8px;padding:16px 12px;border:1px solid var(--vscode-panel-border);border-radius:4px;display:flex;flex-direction:column;gap:8px;align-items:flex-start;';
 			const title = dom.append(box, dom.$('div'));
@@ -164,7 +187,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		addBtn.addEventListener('click', () => {
 			this._formError = undefined;
 			this._mode = 'create';
-			this.render();
+			this.renderContent();
 		});
 
 		const importBtn = dom.append(actionRow, dom.$('button', { type: 'button' })) as HTMLButtonElement;
@@ -173,7 +196,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		importBtn.addEventListener('click', () => {
 			this._formError = undefined;
 			this._mode = 'import';
-			this.render();
+			this.renderContent();
 		});
 
 		const refreshBtn = dom.append(actionRow, dom.$('button', { type: 'button', title: 'Refresh Skills' })) as HTMLButtonElement;
@@ -225,6 +248,7 @@ export class HermesSkillsViewPane extends ViewPane {
 
 		const listEl = dom.append(this._bodyEl, dom.$('div'));
 		listEl.style.cssText = 'flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px;';
+		this._listEl = listEl;
 		this.renderSkillCards(listEl);
 	}
 
@@ -270,8 +294,10 @@ export class HermesSkillsViewPane extends ViewPane {
 			return;
 		}
 
+		const frag = document.createDocumentFragment();
 		for (const skill of filtered) {
-			const card = dom.append(listEl, dom.$('div'));
+			const card = document.createElement('div');
+			frag.appendChild(card);
 			card.style.cssText = 'padding:8px 10px;border-radius:4px;border:1px solid var(--vscode-panel-border);background:var(--vscode-editor-background);display:flex;flex-direction:column;gap:4px;cursor:pointer;';
 			card.addEventListener('click', () => { this.openDetail(skill).catch(() => undefined); });
 
@@ -317,6 +343,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				desc.textContent = skill.description;
 			}
 		}
+		listEl.appendChild(frag);
 	}
 
 	private renderDetailView(skill: IHermesSkillItem): void {
@@ -331,7 +358,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		backBtn.addEventListener('click', () => {
 			this._mode = 'list';
 			this._confirmDelete = false;
-			this.render();
+			this.renderContent();
 		});
 
 		const titleEl = dom.append(header, dom.$('span'));
@@ -368,7 +395,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		toggleBtn.textContent = skill.enabled ? 'Disable' : 'Enable';
 		toggleBtn.addEventListener('click', async () => {
 			this._busy = true;
-			this.render();
+			this.renderContent();
 			try {
 				await this.ecosystemService.toggleSkill(skill.name, !skill.enabled);
 				this._selectedSkill = this.ecosystemService.skills.find(s => s.name === skill.name) ?? { ...skill, enabled: !skill.enabled };
@@ -377,7 +404,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				this.notificationService.error(err instanceof Error ? err.message : String(err));
 			} finally {
 				this._busy = false;
-				this.render();
+				this.renderContent();
 			}
 		});
 
@@ -388,7 +415,7 @@ export class HermesSkillsViewPane extends ViewPane {
 			editBtn.addEventListener('click', () => {
 				this._formError = undefined;
 				this._mode = 'edit';
-				this.render();
+				this.renderContent();
 			});
 
 			if (!this._confirmDelete) {
@@ -397,7 +424,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				delBtn.textContent = 'Delete';
 				delBtn.addEventListener('click', () => {
 					this._confirmDelete = true;
-					this.render();
+					this.renderContent();
 				});
 			} else {
 				const confirmBtn = dom.append(actions, dom.$('button', { type: 'button', disabled: this._busy })) as HTMLButtonElement;
@@ -405,7 +432,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				confirmBtn.textContent = 'Confirm Delete';
 				confirmBtn.addEventListener('click', async () => {
 					this._busy = true;
-					this.render();
+					this.renderContent();
 					try {
 						await this.ecosystemService.deleteSkill(skill.name);
 						this.notificationService.info(`Deleted custom skill '${skill.name}'.`);
@@ -416,7 +443,7 @@ export class HermesSkillsViewPane extends ViewPane {
 					} finally {
 						this._busy = false;
 						this._confirmDelete = false;
-						this.render();
+						this.renderContent();
 					}
 				});
 
@@ -425,7 +452,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				cancelDelBtn.textContent = 'Cancel';
 				cancelDelBtn.addEventListener('click', () => {
 					this._confirmDelete = false;
-					this.render();
+					this.renderContent();
 				});
 			}
 		}
@@ -463,7 +490,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		backBtn.textContent = '← Cancel';
 		backBtn.addEventListener('click', () => {
 			this._mode = isEdit ? 'detail' : 'list';
-			this.render();
+			this.renderContent();
 		});
 		const title = dom.append(header, dom.$('span'));
 		title.style.cssText = 'font-weight:600;';
@@ -507,7 +534,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		saveBtn.addEventListener('click', async () => {
 			this._formError = undefined;
 			this._busy = true;
-			this.render();
+			this.renderContent();
 			try {
 				if (isEdit && this._selectedSkill) {
 					const md = buildSkillMarkdown(this._selectedSkill.name, descInput.value, instArea.value);
@@ -524,7 +551,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				this._formError = err instanceof Error ? err.message : String(err);
 			} finally {
 				this._busy = false;
-				this.render();
+				this.renderContent();
 			}
 		});
 	}
@@ -539,7 +566,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		backBtn.textContent = '← Cancel';
 		backBtn.addEventListener('click', () => {
 			this._mode = 'list';
-			this.render();
+			this.renderContent();
 		});
 		const title = dom.append(header, dom.$('span'));
 		title.style.cssText = 'font-weight:600;';
@@ -576,7 +603,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		importBtn.addEventListener('click', async () => {
 			this._formError = undefined;
 			this._busy = true;
-			this.render();
+			this.renderContent();
 			try {
 				const importedName = await this.ecosystemService.importSkill(rawArea.value, nameInput.value, 'custom');
 				this.notificationService.info(`Imported skill '${importedName}'.`);
@@ -585,7 +612,7 @@ export class HermesSkillsViewPane extends ViewPane {
 				this._formError = err instanceof Error ? err.message : String(err);
 			} finally {
 				this._busy = false;
-				this.render();
+				this.renderContent();
 			}
 		});
 	}
@@ -598,6 +625,8 @@ const HERMES_SKILLS_CONTAINER = Registry.as<IViewContainersRegistry>(ViewContain
 	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [HERMES_SKILLS_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: true }]),
 	storageId: HERMES_SKILLS_CONTAINER_ID,
 	hideIfEmpty: false,
+	rejectAddedViews: true,
+	alwaysUseContainerInfo: true,
 	order: 6,
 	windowEnablement: WindowEnablement.Both,
 }, ViewContainerLocation.Sidebar, { doNotRegisterOpenCommand: false });
@@ -606,8 +635,8 @@ Registry.as<IViewsRegistry>(ViewContainerExtensions.ViewsRegistry).registerViews
 	id: HERMES_SKILLS_VIEW_ID,
 	name: localize2('hermesSkillsView', "Hermes Skills"),
 	containerIcon: hermesSkillsIcon,
-	canToggleVisibility: true,
-	canMoveView: true,
+	canToggleVisibility: false,
+	canMoveView: false,
 	ctorDescriptor: new SyncDescriptor(HermesSkillsViewPane),
 	windowEnablement: WindowEnablement.Both,
 }], HERMES_SKILLS_CONTAINER);

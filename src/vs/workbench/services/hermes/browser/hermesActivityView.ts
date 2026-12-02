@@ -25,6 +25,7 @@ import { Extensions as ViewContainerExtensions, IViewContainersRegistry, IViewDe
 import { IEditorService } from '../../editor/common/editorService.js';
 import { IDiffLine, IHermesActivityService, IHermesActivityStep, IHermesActivityTask, IHermesPendingChange } from './hermesActivityService.js';
 import { IHermesEcosystemService } from './hermesEcosystemService.js';
+import { buildStagedDiffUri } from './hermesWorkflowService.js';
 
 export const HERMES_ACTIVITY_VIEW_ID = 'workbench.view.hermesActivity';
 const hermesActivityIcon = registerIcon('hermes-activity-view-icon', Codicon.sparkle, localize('hermesActivityIcon', "View icon of the Hermes Activity panel."));
@@ -272,14 +273,25 @@ export class HermesActivityViewPane extends ViewPane {
 			cmdText.textContent = change.filePath;
 			cmdText.style.fontWeight = '600';
 		} else {
+			const displayPath = change.operation === 'rename' && change.renameTo
+				? `${change.filePath} -> ${change.renameTo}`
+				: change.filePath;
 			const fileLink = dom.append(left, dom.$('a')) as HTMLAnchorElement;
-			fileLink.textContent = change.filePath;
+			fileLink.textContent = displayPath;
 			fileLink.style.fontWeight = '600';
 			fileLink.style.cursor = 'pointer';
 			fileLink.style.color = 'var(--vscode-textLink-foreground, #3794ff)';
 			fileLink.style.textDecoration = 'none';
 			this._register(dom.addDisposableListener(fileLink, dom.EventType.CLICK, () => {
-				this.openWorkspaceFile(change.filePath);
+				if (change.status === 'pending') {
+					this.editorService.openEditor({
+						original: { resource: buildStagedDiffUri(change.id, 'original', change.filePath) },
+						modified: { resource: buildStagedDiffUri(change.id, 'modified', change.renameTo || change.filePath) },
+						label: `${displayPath} (Staged Diff)`,
+					}).catch(() => undefined);
+				} else {
+					this.openWorkspaceFile(change.renameTo || change.filePath);
+				}
 			}));
 
 			const stats = dom.append(left, dom.$('span'));
@@ -297,6 +309,17 @@ export class HermesActivityViewPane extends ViewPane {
 		right.style.display = 'flex';
 		right.style.alignItems = 'center';
 		right.style.gap = '6px';
+
+		if (change.operation !== 'command') {
+			const diffEditorBtn = this.makeButton(right, localize('hermesOpenNativeDiff', "Open Diff"));
+			this._register(dom.addDisposableListener(diffEditorBtn, dom.EventType.CLICK, () => {
+				this.editorService.openEditor({
+					original: { resource: buildStagedDiffUri(change.id, 'original', change.filePath) },
+					modified: { resource: buildStagedDiffUri(change.id, 'modified', change.renameTo || change.filePath) },
+					label: `${change.filePath} (Staged Diff)`,
+				}).catch(() => undefined);
+			}));
+		}
 
 		if (change.operation !== 'command' && !isCollapsed) {
 			const modeBtn = this.makeButton(right, isSideBySide ? 'Inline' : 'Side-by-Side');

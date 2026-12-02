@@ -129,6 +129,21 @@ export class HermesPluginsViewPane extends ViewPane {
 		this.renderList();
 	}
 
+	protected override layoutBody(height: number, width: number): void {
+		super.layoutBody(height, width);
+		if (this._root) {
+			this._root.style.height = `${height}px`;
+			this._root.style.width = `${width}px`;
+		}
+	}
+
+	override setVisible(visible: boolean): void {
+		super.setVisible(visible);
+		if (visible && this.ecosystemService.isConnected && this.ecosystemService.plugins.length === 0 && !this.ecosystemService.pluginsLoading) {
+			this.ecosystemService.refreshPlugins(false).catch(() => undefined);
+		}
+	}
+
 	private renderList(): void {
 		if (!this._listEl || !this._root) {
 			return;
@@ -339,6 +354,8 @@ const HERMES_PLUGINS_CONTAINER = Registry.as<IViewContainersRegistry>(ViewContai
 	ctorDescriptor: new SyncDescriptor(ViewPaneContainer, [HERMES_PLUGINS_CONTAINER_ID, { mergeViewWithContainerWhenSingleView: true }]),
 	storageId: HERMES_PLUGINS_CONTAINER_ID,
 	hideIfEmpty: false,
+	rejectAddedViews: true,
+	alwaysUseContainerInfo: true,
 	order: 5,
 	windowEnablement: WindowEnablement.Both,
 }, ViewContainerLocation.Sidebar, { doNotRegisterOpenCommand: false });
@@ -347,8 +364,8 @@ Registry.as<IViewsRegistry>(ViewContainerExtensions.ViewsRegistry).registerViews
 	id: HERMES_PLUGINS_VIEW_ID,
 	name: localize2('hermesPluginsView', "Hermes Plugins"),
 	containerIcon: hermesPluginsIcon,
-	canToggleVisibility: true,
-	canMoveView: true,
+	canToggleVisibility: false,
+	canMoveView: false,
 	ctorDescriptor: new SyncDescriptor(HermesPluginsViewPane),
 	windowEnablement: WindowEnablement.Both,
 }], HERMES_PLUGINS_CONTAINER);

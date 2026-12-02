@@ -10,7 +10,7 @@ import * as path from 'path';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { ILogService } from '../../log/common/log.js';
-import { HermesModelEngine, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesCommandResult, IHermesGatewayEventMsg, IHermesGatewayRequestCancel, IHermesGatewayServerRequest, IHermesHttpResponse, IHermesSafePathResult, IHermesSkillDeleteResult } from '../common/hermesBridge.js';
+import { HermesModelEngine, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesCommandResult, IHermesGatewayEventMsg, IHermesGatewayRequestCancel, IHermesGatewayServerRequest, IHermesHttpResponse, IHermesSafePathResult, IHermesSkillDeleteResult, IHermesStagedCommandFile } from '../common/hermesBridge.js';
 import { IBridgeAdapter } from './adapters/bridgeAdapter.js';
 import { KiloAdapter } from './adapters/kiloAdapter.js';
 import { OpenCodeAdapter } from './adapters/openCodeAdapter.js';
@@ -57,6 +57,7 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 	private _gwHttpBaseUrl: string | undefined;
 	private _gwCookieHeader: string | undefined;
 	private _gwBearerToken: string | undefined;
+	private _localHermesGatewayTokens: string[] = [];
 
 	private readonly _server: HermesBridgeServer;
 
@@ -73,7 +74,10 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 			() => this._apiKey,
 			() => this.filteredModels(),
 			err => this._onDidProviderError.fire(err),
+			() => this._localHermesGatewayTokens,
 		));
+
+		this.loadLocalHermesGatewayTokens().catch(() => undefined);
 
 		this.ensureStarted().catch(err => {
 			this.logService.warn('[hermes-bridge] Failed to start bridge server:', err);
@@ -81,6 +85,26 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 		this.listModels(true).catch(err => {
 			this.logService.info('[hermes-bridge] Initial model list fetch failed:', err instanceof Error ? err.message : String(err));
 		});
+	}
+
+	private async loadLocalHermesGatewayTokens(): Promise<void> {
+		try {
+			const envPath = path.join(os.homedir(), '.hermes', '.env');
+			const raw = await fs.readFile(envPath, 'utf8');
+			const tokens: string[] = [];
+			for (const line of raw.split(/\r?\n/)) {
+				const m = line.match(/^HERMES_CUSTOM_LOCALHOST_\d+_API_KEY\s*=\s*(.+)$/);
+				if (m?.[1]) {
+					const val = m[1].trim().replace(/^['"]|['"]$/g, '');
+					if (val) {
+						tokens.push(val);
+					}
+				}
+			}
+			this._localHermesGatewayTokens = tokens;
+		} catch {
+			// ~/.hermes/.env may not exist in standalone mode
+		}
 	}
 
 	private ensureStarted(): Promise<string> {
@@ -544,6 +568,65 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 				});
 			});
 		});
+	}
+
+	async runCommandInStagedOverlay(cwd: string, command: string, stagedFiles: readonly IHermesStagedCommandFile[]): Promise<IHermesCommandResult> {
+		if (!cwd || stagedFiles.length === 0) {
+			return this.runCommand(cwd, command);
+		}
+
+		const symlinkDirs = new Set(['node_modules', '.git', 'out', '.build', '.next', 'target', 'dist', '__pycache__', '.venv', 'venv']);
+		const stagedRoots = new Set<string>();
+		for (const sf of stagedFiles) {
+			const top = sf.filePath.replace(/\\/g, '/').replace(/^\.\//, '').split('/')[0];
+			if (top) {
+				stagedRoots.add(top);
+			}
+			if (sf.renameTo) {
+				const topRename = sf.renameTo.replace(/\\/g, '/').replace(/^\.\//, '').split('/')[0];
+				if (topRename) {
+					stagedRoots.add(topRename);
+				}
+			}
+		}
+
+		const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hermes-staged-run-'));
+		try {
+			const entries = await fs.readdir(cwd, { withFileTypes: true });
+			for (const entry of entries) {
+				const srcPath = path.join(cwd, entry.name);
+				const dstPath = path.join(tmpRoot, entry.name);
+				if (entry.isDirectory() && symlinkDirs.has(entry.name) && !stagedRoots.has(entry.name)) {
+					await fs.symlink(srcPath, dstPath, process.platform === 'win32' ? 'junction' : 'dir');
+				} else {
+					await fs.cp(srcPath, dstPath, {
+						recursive: true,
+						filter: (src) => {
+							const base = path.basename(src);
+							return src === srcPath || !symlinkDirs.has(base);
+						},
+					});
+				}
+			}
+
+			for (const sf of stagedFiles) {
+				const safeTarget = await resolveSafeWorkspacePathNode(tmpRoot, sf.filePath);
+				if (sf.operation === 'delete') {
+					await fs.rm(safeTarget.resolvedPath, { recursive: true, force: true });
+				} else if (sf.operation === 'rename' && sf.renameTo) {
+					const safeDest = await resolveSafeWorkspacePathNode(tmpRoot, sf.renameTo);
+					await fs.mkdir(path.dirname(safeDest.resolvedPath), { recursive: true });
+					await fs.rename(safeTarget.resolvedPath, safeDest.resolvedPath);
+				} else {
+					await fs.mkdir(path.dirname(safeTarget.resolvedPath), { recursive: true });
+					await fs.writeFile(safeTarget.resolvedPath, sf.content, 'utf8');
+				}
+			}
+
+			return await this.runCommand(tmpRoot, command);
+		} finally {
+			await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
+		}
 	}
 
 	private appendQueryParam(rawUrl: string, key: string, value: string): string {

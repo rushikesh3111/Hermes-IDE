@@ -224,17 +224,22 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 	private _pluginsLoading = false;
 	private _pluginsError: string | undefined;
 	private _pluginsInFlight: Promise<void> | undefined;
+	private _pluginsFetchedAt = 0;
 
 	private _skills: IHermesSkillItem[] = [];
 	private _skillsLoading = false;
 	private _skillsError: string | undefined;
 	private _skillsInFlight: Promise<void> | undefined;
+	private _skillsFetchedAt = 0;
+	private readonly _skillContentCache = new Map<string, IHermesSkillDetail>();
 
 	private _connectors: IHermesConnectorItem[] = [];
 	private _connectorsLoading = false;
 	private _connectorsError: string | undefined;
 	private _connectorsInFlight: Promise<void> | undefined;
+	private _connectorsFetchedAt = 0;
 	private _portalConfigured = false;
+	private static readonly CACHE_TTL_MS = 30_000;
 
 	get plugins(): readonly IHermesPluginItem[] { return this._plugins; }
 	get pluginsLoading(): boolean { return this._pluginsLoading; }
@@ -268,12 +273,16 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 				this._plugins = [];
 				this._pluginsError = undefined;
 				this._pluginsLoading = false;
+				this._pluginsFetchedAt = 0;
 				this._skills = [];
 				this._skillsError = undefined;
 				this._skillsLoading = false;
+				this._skillsFetchedAt = 0;
+				this._skillContentCache.clear();
 				this._connectors = [];
 				this._connectorsError = undefined;
 				this._connectorsLoading = false;
+				this._connectorsFetchedAt = 0;
 				this._portalConfigured = false;
 				this._onDidChangePlugins.fire();
 				this._onDidChangeSkills.fire();
@@ -311,11 +320,11 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 			this._onDidChangePlugins.fire();
 			return;
 		}
-		if (this._pluginsInFlight && !force) {
-			return this._pluginsInFlight;
-		}
 		if (this._pluginsInFlight) {
 			return this._pluginsInFlight;
+		}
+		if (!force && this._plugins.length > 0 && (Date.now() - this._pluginsFetchedAt) < HermesEcosystemService.CACHE_TTL_MS) {
+			return;
 		}
 
 		this._pluginsLoading = true;
@@ -384,6 +393,7 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 				}
 
 				this._plugins = merged;
+				this._pluginsFetchedAt = Date.now();
 			} catch (err) {
 				this._pluginsError = err instanceof Error ? err.message : String(err);
 				this.logService.warn('[hermes-ecosystem] Failed to fetch plugins:', this._pluginsError);
@@ -436,11 +446,14 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 			this._onDidChangeSkills.fire();
 			return;
 		}
-		if (this._skillsInFlight && !force) {
-			return this._skillsInFlight;
-		}
 		if (this._skillsInFlight) {
 			return this._skillsInFlight;
+		}
+		if (!force && this._skills.length > 0 && (Date.now() - this._skillsFetchedAt) < HermesEcosystemService.CACHE_TTL_MS) {
+			return;
+		}
+		if (force) {
+			this._skillContentCache.clear();
 		}
 
 		this._skillsLoading = true;
@@ -462,6 +475,7 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 						isCustom: prov === 'agent',
 					};
 				});
+				this._skillsFetchedAt = Date.now();
 			} catch (err) {
 				this._skillsError = err instanceof Error ? err.message : String(err);
 				this.logService.warn('[hermes-ecosystem] Failed to fetch skills:', this._skillsError);
@@ -476,10 +490,16 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 	}
 
 	async getSkillContent(name: string): Promise<IHermesSkillDetail> {
-		return this.hermesService.gatewayHttpRequest<IHermesSkillDetail>(
+		const cached = this._skillContentCache.get(name);
+		if (cached) {
+			return cached;
+		}
+		const detail = await this.hermesService.gatewayHttpRequest<IHermesSkillDetail>(
 			'GET',
 			`/api/skills/content?name=${encodeURIComponent(name)}`
 		);
+		this._skillContentCache.set(name, detail);
+		return detail;
 	}
 
 	async toggleSkill(name: string, enabled: boolean): Promise<void> {
@@ -548,11 +568,11 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 			this._onDidChangeConnectors.fire();
 			return;
 		}
-		if (this._connectorsInFlight && !force) {
-			return this._connectorsInFlight;
-		}
 		if (this._connectorsInFlight) {
 			return this._connectorsInFlight;
+		}
+		if (!force && this._connectors.length > 0 && (Date.now() - this._connectorsFetchedAt) < HermesEcosystemService.CACHE_TTL_MS) {
+			return;
 		}
 
 		this._connectorsLoading = true;
@@ -637,6 +657,7 @@ export class HermesEcosystemService extends Disposable implements IHermesEcosyst
 				}
 
 				this._connectors = merged;
+				this._connectorsFetchedAt = Date.now();
 			} catch (err) {
 				this._connectorsError = err instanceof Error ? err.message : String(err);
 				this.logService.warn('[hermes-ecosystem] Failed to fetch connectors:', this._connectorsError);
