@@ -36,6 +36,10 @@ import { mixin } from '../../../../../../base/common/objects.js';
 import { autorun, constObservable, derived, derivedOpts, IObservable, IReader, ISettableObservable, ITransaction, observableFromEvent, observableSignalFromEvent, observableValue, transaction } from '../../../../../../base/common/observable.js';
 import { isMacintosh, isWeb, OS } from '../../../../../../base/common/platform.js';
 import { AgentSandboxEnabledSettingValue, AgentSandboxSettingId, isAgentSandboxEnabledValue, isTerminalSandboxSupported } from '../../../../../../platform/sandbox/common/settings.js';
+import { IHermesActivityService } from '../../../../../services/hermes/browser/hermesActivityService.js';
+import { HermesFileReviewWidget } from '../../../../../services/hermes/browser/hermesFileReviewWidget.js';
+import { IEditorService } from '../../../../../services/editor/common/editorService.js';
+import { ICommandService } from '../../../../../../platform/commands/common/commands.js';
 import { IRemoteAgentService } from '../../../../../services/remote/common/remoteAgentService.js';
 import { isEqual } from '../../../../../../base/common/resources.js';
 import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js';
@@ -3945,6 +3949,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 						dom.h('.chat-todo-list-widget-container@chatInputTodoListWidgetContainer'),
 						dom.h('.chat-artifacts-widget-container@chatArtifactsWidgetContainer'),
 						dom.h('.chat-editing-session@chatEditingSessionWidgetContainer'),
+						dom.h('.hermes-file-review-dock@hermesFileReviewContainer'),
 						dom.h(`.chat-attachment-hint-container.${chatInputStackSlotClass}@chatAttachmentHintContainer`),
 						dom.h(`.chat-getting-started-tip-container.${chatInputStackSlotClass}@chatGettingStartedTipContainer`),
 						dom.h('.interactive-input-and-side-toolbar@inputAndSideToolbar', [
@@ -3982,6 +3987,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 					dom.h('.chat-todo-list-widget-container@chatInputTodoListWidgetContainer'),
 					dom.h('.chat-artifacts-widget-container@chatArtifactsWidgetContainer'),
 					dom.h('.chat-editing-session@chatEditingSessionWidgetContainer'),
+					dom.h('.hermes-file-review-dock@hermesFileReviewContainer'),
 					dom.h(`.chat-attachment-hint-container.${chatInputStackSlotClass}@chatAttachmentHintContainer`),
 					dom.h(`.chat-getting-started-tip-container.${chatInputStackSlotClass}@chatGettingStartedTipContainer`),
 					dom.h('.interactive-input-and-side-toolbar@inputAndSideToolbar', [
@@ -4038,6 +4044,28 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 			this.secondaryToolbarContainer.style.display = 'none';
 		}
 		this.chatEditingSessionWidgetContainer = elements.chatEditingSessionWidgetContainer;
+		const hermesFileReviewContainer = elements.hermesFileReviewContainer as HTMLElement;
+		try {
+			const [hermesActivityService, editorService, commandService] = this.instantiationService.invokeFunction(a => [
+				a.get(IHermesActivityService),
+				a.get(IEditorService),
+				a.get(ICommandService),
+			]);
+			const reviewWidget = this._register(new HermesFileReviewWidget(
+				hermesActivityService,
+				editorService,
+				commandService,
+				this.configurationService,
+				visible => {
+					dom.setVisibility(visible, hermesFileReviewContainer);
+					setChatInputStackSlot(hermesFileReviewContainer, visible ? ChatInputStackSlot.Docked : ChatInputStackSlot.Empty);
+					this._onDidChangeHeight?.fire();
+				}
+			));
+			hermesFileReviewContainer.appendChild(reviewWidget.domNode);
+		} catch (err) {
+			this.logService?.warn('[hermes-file-review-dock] Failed to mount review widget:', err);
+		}
 		this.chatInputTodoListWidgetContainer = elements.chatInputTodoListWidgetContainer;
 		this.chatArtifactsWidgetContainer = elements.chatArtifactsWidgetContainer;
 		this.chatGettingStartedTipContainer = elements.chatGettingStartedTipContainer;

@@ -260,6 +260,7 @@ export interface IHermesToolApprovalRequest {
 export interface IHermesToolExecutionContext {
 	readonly activityService: IHermesActivityService;
 	readonly taskId: string;
+	readonly executionMode?: 'review' | 'autoApply' | 'readOnly';
 	readonly requestApproval?: (req: IHermesToolApprovalRequest) => Promise<{ approved: boolean; feedback?: string }>;
 }
 
@@ -347,6 +348,13 @@ export async function executeWorkspaceTool(
 		return { output: 'No workspace folder is currently opened in Hermes-IDE. Please open a folder first.', isError: true };
 	}
 
+	const executionMode = reviewContext?.executionMode ?? 'review';
+	const isWriteTool = name === 'create_file' || name === 'edit_file' || name === 'patch_file' || name === 'delete_file' || name === 'rename_file';
+	if (executionMode === 'readOnly' && isWriteTool) {
+		return { output: `Read-Only Mode is active: "${name}" is blocked from modifying workspace files.`, isError: true };
+	}
+	const effectiveReviewContext = executionMode === 'autoApply' ? undefined : reviewContext;
+
 	try {
 		switch (name) {
 			case 'list_dir': {
@@ -386,7 +394,7 @@ export async function executeWorkspaceTool(
 				const target = await resolveSafeWorkspaceUri(rawPath, root, bridgeService);
 				const relPath = relativePath(root, target) ?? target.fsPath;
 
-				if (reviewContext) {
+				if (effectiveReviewContext) {
 					const existingStaged = reviewContext.activityService.getStagedFile(relPath);
 					const existsNow = await fileService.exists(target);
 					const op: 'create' | 'edit' = existingStaged
@@ -444,7 +452,7 @@ export async function executeWorkspaceTool(
 				}
 				const updated = currentEffective.replace(targetText, replacement);
 
-				if (reviewContext) {
+				if (effectiveReviewContext) {
 					const op: 'create' | 'edit' = existingStaged?.operation === 'create' ? 'create' : 'edit';
 					const applyEdit = buildApplyFnForStagedChange(
 						{ filePath: relPath, operation: op, originalContent: diskBaseline, proposedContent: updated },
@@ -497,7 +505,7 @@ export async function executeWorkspaceTool(
 					}
 				}
 
-				if (reviewContext) {
+				if (effectiveReviewContext) {
 					const existingStaged = reviewContext.activityService.getStagedFile(relPath);
 					let originalContent = existingStaged ? existingStaged.originalContent : '';
 					if (!existingStaged) {
@@ -650,7 +658,7 @@ export async function executeWorkspaceTool(
 				if (await fileService.exists(newTarget)) {
 					return { output: `Destination already exists: ${newRel}`, isError: true };
 				}
-				if (reviewContext) {
+				if (effectiveReviewContext) {
 					let contentSnapshot = existingStaged?.proposedContent ?? '';
 					if (!existingStaged) {
 						try {
@@ -715,7 +723,7 @@ export async function executeWorkspaceTool(
 					}
 					updated = updated.replace(t, r);
 				}
-				if (reviewContext) {
+				if (effectiveReviewContext) {
 					const op: 'create' | 'edit' = existingStaged?.operation === 'create' ? 'create' : 'edit';
 					const applyPatch = buildApplyFnForStagedChange(
 						{ filePath: relPath, operation: op, originalContent: diskBaseline, proposedContent: updated },

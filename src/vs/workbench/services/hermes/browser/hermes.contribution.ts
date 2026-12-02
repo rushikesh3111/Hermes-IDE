@@ -39,7 +39,7 @@ import { IChatAgentHistoryEntry, IChatAgentImplementation, IChatAgentRequest, IC
 import { IEditorService } from '../../editor/common/editorService.js';
 import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../statusbar/browser/statusbar.js';
 import { IViewsService } from '../../views/common/viewsService.js';
-import { HermesConfiguration, HermesConnectionState, IHermesService } from '../common/hermesService.js';
+import { HermesConfiguration, HermesConnectionState, HermesExecutionMode, IHermesService } from '../common/hermesService.js';
 import { HermesActivityStepKind, IHermesActivityService, IHermesPendingChange, IHermesPlanStep } from './hermesActivityService.js';
 import { HERMES_ACTIVITY_VIEW_ID } from './hermesActivityView.js';
 import { parseSkillFrontmatter } from './hermesEcosystemService.js';
@@ -123,7 +123,43 @@ configurationRegistry.registerConfiguration({
 			default: '127.0.0.1',
 			description: localize('hermes.bridgeHost', "Bind host for the Hermes model bridge (use 127.0.0.1 for local-only, or 0.0.0.0 / server IP for LAN/remote access)."),
 		},
+		[HermesConfiguration.ExecutionMode]: {
+			type: 'string',
+			enum: ['review', 'autoApply', 'readOnly'],
+			enumDescriptions: [
+				localize('hermes.executionMode.review', "Review Mode (Default): All proposed file changes are staged for user Accept/Reject approval before touching disk."),
+				localize('hermes.executionMode.autoApply', "Auto-Apply Mode: File changes are applied directly to disk while still tracked in real time."),
+				localize('hermes.executionMode.readOnly', "Read-Only Mode: Agent can inspect the workspace, but file modifications are blocked."),
+			],
+			default: 'review',
+			description: localize('hermes.executionMode', "Controls how Hermes Agent handles file modifications."),
+		},
 	},
+});
+
+registerAction2(class SelectHermesExecutionModeAction extends Action2 {
+	constructor() {
+		super({
+			id: 'hermes.selectExecutionMode',
+			title: localize2('hermes.selectExecutionMode', "Hermes: Select Execution Mode"),
+			f1: true,
+		});
+	}
+
+	override async run(accessor: ServicesAccessor): Promise<void> {
+		const quickInputService = accessor.get(IQuickInputService);
+		const configurationService = accessor.get(IConfigurationService);
+		const current = configurationService.getValue<string>(HermesConfiguration.ExecutionMode) || 'review';
+		const picks = [
+			{ id: 'review', label: localize('hermes.modeReview', "Review Mode (Default)"), description: current === 'review' ? 'Active — Stage all changes for Accept/Reject' : 'Stage all changes for Accept/Reject' },
+			{ id: 'autoApply', label: localize('hermes.modeAutoApply', "Auto-Apply Mode"), description: current === 'autoApply' ? 'Active — Apply file changes directly' : 'Apply file changes directly' },
+			{ id: 'readOnly', label: localize('hermes.modeReadOnly', "Read-Only Mode"), description: current === 'readOnly' ? 'Active — Block all file modifications' : 'Block all file modifications' },
+		];
+		const picked = await quickInputService.pick(picks, { placeHolder: localize('hermes.pickExecutionMode', "Select Hermes Agent file execution mode") });
+		if (picked) {
+			await configurationService.updateValue(HermesConfiguration.ExecutionMode, picked.id, ConfigurationTarget.USER);
+		}
+	}
 });
 
 registerAction2(class ConnectHermesAction extends Action2 {
@@ -636,6 +672,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		};
 
 		const fileEditToolNames = new Set(['write_file', 'patch', 'edit_file', 'create_file', 'delete_file', 'patch_file', 'apply_patch']);
+		const readOnlyToolNames = new Set(['read_file', 'list_dir', 'search_files', 'web_search', 'web_extract', 'skill_view', 'skills_list', 'clarify', 'session_search', 'memory']);
+		const executionMode = this.getExecutionMode();
+		const turnBaselinePromise = cwd && this.bridgeService
+			? this.bridgeService.snapshotWorkspaceFiles(cwd).catch(() => undefined)
+			: undefined;
 		const preEditSnapshots = new Map<string, Promise<{ relPath: string; targetUri: URI; existed: boolean; originalContent: string } | undefined>>();
 		const postEditTasks: Promise<void>[] = [];
 		const executedCommands: Array<{ command: string; output: string; isError: boolean }> = [];
@@ -663,7 +704,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			const turnStore = new DisposableStore();
 			const activeToolSteps = new Map<string, string>();
 			const pendingServerRequests = new Map<string, string>();
+			const activeCarousels = new Map<string, ChatQuestionCarouselData>();
 			const handledServerRequests = new Set<string>();
+			let awaitingUserInputCount = 0;
 			let streamedTextLength = 0;
 			let finished = false;
 			let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
@@ -675,6 +718,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						clearTimeout(inactivityTimer);
 						inactivityTimer = undefined;
 					}
+					for (const c of activeCarousels.values()) {
+						c.dismiss(undefined);
+					}
+					activeCarousels.clear();
 					if (usePlan) {
 						this.updatePlanStepState(taskId, planSteps, 'plan-analyze', 'completed');
 						this.updatePlanStepState(taskId, planSteps, 'plan-implement', status === 'completed' ? 'completed' : 'failed');
@@ -690,6 +737,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			const resetInactivityTimer = () => {
 				if (inactivityTimer) {
 					clearTimeout(inactivityTimer);
+					inactivityTimer = undefined;
+				}
+				if (awaitingUserInputCount > 0) {
+					return;
 				}
 				inactivityTimer = setTimeout(() => {
 					const msg = localize('hermes.turnTimeout', "Hermes timed out waiting for a final response (120s inactivity). Please retry.");
@@ -698,6 +749,18 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				}, 120_000);
 			};
 			resetInactivityTimer();
+
+			const beginUserInputWait = () => {
+				awaitingUserInputCount++;
+				if (inactivityTimer) {
+					clearTimeout(inactivityTimer);
+					inactivityTimer = undefined;
+				}
+			};
+			const endUserInputWait = () => {
+				awaitingUserInputCount = Math.max(0, awaitingUserInputCount - 1);
+				resetInactivityTimer();
+			};
 
 			turnStore.add(token.onCancellationRequested(() => {
 				this.hermesService.interruptSession(sessionId).catch(() => undefined);
@@ -716,46 +779,204 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 				if (req.method === 'approval') {
 					const command = String(req.params.command ?? req.params.description ?? req.params.tool_name ?? 'Gateway operation');
-					const description = typeof req.params.description === 'string' ? req.params.description : 'Hermes Gateway requested permission to execute this operation.';
+					const description = typeof req.params.description === 'string' && req.params.description.trim()
+						? req.params.description
+						: 'Hermes Agent requested permission to execute this command.';
 					const toolName = typeof req.params.tool_name === 'string' ? req.params.tool_name : 'terminal';
 					const ruleKey = toolName === 'terminal' || toolName === 'run_command' ? extractCommandRule(command) : `${toolName}:${command.slice(0, 48)}`;
 					const stepId = this.activityService.addStep(taskId, 'command', `Approval required: ${command}`);
 
 					void (async () => {
+						beginUserInputWait();
+						try {
+							if (usePlan) {
+								this.updatePlanStepState(taskId, planSteps, 'plan-analyze', 'completed');
+								this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'approval_required', ruleKey);
+								this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
+							}
+							const decision = await this.requestInlineApproval(
+								progress,
+								taskId,
+								request.sessionResource.toString(),
+								{
+									category: toolName.includes('delete') ? 'delete' : 'command',
+									title: `${toolName}: ${ruleKey}`,
+									commandOrOperation: command,
+									reason: description,
+									cwd: cwd || '.',
+									ruleKey,
+								},
+								token,
+								carousel => activeCarousels.set(reqKey, carousel)
+							);
+							activeCarousels.delete(reqKey);
+							if (usePlan) {
+								this.updatePlanStepState(taskId, planSteps, 'plan-implement', decision.approved ? 'in_progress' : 'failed');
+								this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
+							}
+							if (decision.approved) {
+								await this.hermesService.respondServerRequest(req.id, {
+									choice: decision.scope === 'always' ? 'always' : decision.scope === 'session' ? 'session' : 'once',
+								});
+								this.activityService.completeStep(taskId, stepId, `Approved (${decision.scope})`);
+							} else {
+								await this.hermesService.respondServerRequest(req.id, {
+									choice: 'deny',
+									reason: decision.feedback,
+								});
+								this.activityService.failStep(taskId, stepId, decision.feedback ? `Rejected: ${decision.feedback}` : 'Rejected by user');
+							}
+						} finally {
+							activeCarousels.delete(reqKey);
+							endUserInputWait();
+						}
+					})().catch(() => undefined);
+				} else if (req.method === 'clarify') {
+					const batchQuestions = Array.isArray(req.params.questions) ? req.params.questions as Array<{ qid?: unknown; question?: unknown; choices?: unknown; multi_select?: unknown }> : undefined;
+					const singleQuestion = typeof req.params.question === 'string' ? req.params.question : '';
+					const singleChoices = Array.isArray(req.params.choices) ? req.params.choices.map(c => String(c)) : undefined;
+					const singleMulti = Boolean(req.params.multi_select);
+					const stepId = this.activityService.addStep(taskId, 'plan', `Waiting for user input: ${(singleQuestion || 'Clarification').slice(0, 80)}`);
+
+					void (async () => {
+						beginUserInputWait();
+						this.activityService.setTaskPhase(taskId, 'Waiting for approval');
 						if (usePlan) {
-							this.updatePlanStepState(taskId, planSteps, 'plan-analyze', 'completed');
-							this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'approval_required', ruleKey);
+							this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'approval_required', 'User input');
 							this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
 						}
-						const decision = await this.requestInlineApproval(
-							progress,
-							taskId,
-							request.sessionResource.toString(),
-							{
-								category: toolName.includes('delete') ? 'delete' : 'command',
-								title: `${toolName}: ${ruleKey}`,
-								commandOrOperation: command,
-								reason: description,
-								cwd: cwd || '.',
-								ruleKey,
-							},
-							token
-						);
-						if (usePlan) {
-							this.updatePlanStepState(taskId, planSteps, 'plan-implement', decision.approved ? 'in_progress' : 'failed');
-							this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
+						try {
+							if (batchQuestions && batchQuestions.length > 0) {
+								const carousel = new ChatQuestionCarouselData(
+									batchQuestions.map((q, idx) => {
+										const qid = String(q.qid ?? `q_${idx}`);
+										const qText = String(q.question ?? 'Please clarify');
+										const qChoices = Array.isArray(q.choices) && q.choices.length > 0 ? q.choices.map(c => String(c)) : undefined;
+										const qLooksLikePerm = !qChoices && /\b(allow|approve|permission|execute|run|command|terminal|confirm|proceed)\b/i.test(qText);
+										const effectiveQChoices = qChoices ?? (qLooksLikePerm ? ['Allow Once', 'Allow for This Session', 'Always Allow', 'Reject'] : undefined);
+										return effectiveQChoices
+											? {
+												id: qid,
+												type: (q.multi_select ? 'multiSelect' : 'singleSelect') as 'multiSelect' | 'singleSelect',
+												title: qLooksLikePerm ? localize('hermes.clarifyPermissionTitle', "Permission required") : qText,
+												message: qLooksLikePerm ? new MarkdownString(qText) : undefined,
+												allowFreeformInput: true,
+												defaultValue: effectiveQChoices[0],
+												options: effectiveQChoices.map((c, i) => ({ id: `${qid}_${i}`, label: c, value: c })),
+											}
+											: {
+												id: qid,
+												type: 'text' as const,
+												title: qText,
+											};
+									}),
+									true
+								);
+								activeCarousels.set(reqKey, carousel);
+								progress([carousel]);
+								const cancelSub = token.onCancellationRequested(() => carousel.dismiss(undefined));
+								const { answers } = await carousel.completion.p;
+								cancelSub.dispose();
+								const mapped: Record<string, string> = {};
+								if (answers) {
+									for (const [k, v] of Object.entries(answers)) {
+										if (typeof v === 'string') {
+											mapped[k] = v;
+										} else if (v && typeof v === 'object') {
+											const obj = v as { selectedValue?: string; selectedValues?: string[]; freeformValue?: string };
+											mapped[k] = obj.freeformValue || obj.selectedValue || (Array.isArray(obj.selectedValues) ? obj.selectedValues.join(', ') : '');
+										}
+									}
+								}
+								await this.hermesService.respondServerRequest(req.id, answers ? { answers: mapped } : {});
+								this.activityService.completeStep(taskId, stepId, answers ? 'Answered by user' : 'Skipped');
+							} else {
+								const looksLikePermission = (!singleChoices || singleChoices.length === 0)
+									&& /\b(allow|approve|permission|execute|run|command|terminal|confirm|proceed)\b/i.test(singleQuestion);
+								const effectiveChoices = singleChoices && singleChoices.length > 0
+									? singleChoices
+									: looksLikePermission
+										? ['Allow Once', 'Allow for This Session', 'Always Allow', 'Reject']
+										: undefined;
+
+								const carousel = new ChatQuestionCarouselData(
+									[
+										effectiveChoices
+											? {
+												id: 'clarify',
+												type: singleMulti ? 'multiSelect' : 'singleSelect',
+												title: looksLikePermission
+													? localize('hermes.clarifyPermissionTitle', "Permission required")
+													: localize('hermes.clarifyTitle', "Hermes needs your input"),
+												message: new MarkdownString(singleQuestion || 'Please choose an option:'),
+												allowFreeformInput: true,
+												defaultValue: effectiveChoices[0],
+												options: effectiveChoices.map((c, i) => ({ id: `opt_${i}`, label: c, value: c })),
+											}
+											: {
+												id: 'clarify',
+												type: 'text',
+												title: localize('hermes.clarifyTitle', "Hermes needs your input"),
+												message: new MarkdownString(singleQuestion || 'Please respond:'),
+											}
+									],
+									true
+								);
+								activeCarousels.set(reqKey, carousel);
+								progress([carousel]);
+								const cancelSub = token.onCancellationRequested(() => carousel.dismiss(undefined));
+								const { answers } = await carousel.completion.p;
+								cancelSub.dispose();
+								let answerStr = '';
+								const raw = answers?.['clarify'];
+								if (typeof raw === 'string') {
+									answerStr = raw;
+								} else if (raw && typeof raw === 'object') {
+									const obj = raw as { selectedValue?: string; selectedValues?: string[]; freeformValue?: string };
+									answerStr = obj.freeformValue?.trim() || obj.selectedValue || (Array.isArray(obj.selectedValues) ? obj.selectedValues.join(', ') : '') || '';
+								}
+								await this.hermesService.respondServerRequest(req.id, { answer: answerStr });
+								this.activityService.completeStep(taskId, stepId, answerStr ? `User: ${answerStr}` : 'Skipped');
+							}
+						} finally {
+							activeCarousels.delete(reqKey);
+							this.activityService.setTaskPhase(taskId, 'Running');
+							if (usePlan) {
+								this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'in_progress');
+								this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
+							}
+							endUserInputWait();
 						}
-						if (decision.approved) {
-							await this.hermesService.respondServerRequest(req.id, {
-								choice: decision.scope === 'always' ? 'always' : decision.scope === 'session' ? 'session' : 'once',
-							});
-							this.activityService.completeStep(taskId, stepId, `Approved (${decision.scope})`);
-						} else {
-							await this.hermesService.respondServerRequest(req.id, {
-								choice: 'deny',
-								reason: decision.feedback,
-							});
-							this.activityService.failStep(taskId, stepId, decision.feedback ? `Rejected: ${decision.feedback}` : 'Rejected by user');
+					})().catch(() => undefined);
+				} else if (req.method === 'sudo' || req.method === 'secret') {
+					const promptText = String(req.params.prompt ?? req.params.command ?? req.params.env_var ?? 'Authentication required');
+					const stepId = this.activityService.addStep(taskId, 'command', `Input required: ${req.method}`);
+					void (async () => {
+						beginUserInputWait();
+						this.activityService.setTaskPhase(taskId, 'Waiting for approval');
+						try {
+							const carousel = new ChatQuestionCarouselData(
+								[{
+									id: 'secret',
+									type: 'text',
+									password: true,
+									title: req.method === 'sudo' ? localize('hermes.sudoTitle', "Sudo password required") : localize('hermes.secretTitle', "Secret input required"),
+									message: new MarkdownString(`\`${promptText}\``),
+								}],
+								true
+							);
+							activeCarousels.set(reqKey, carousel);
+							progress([carousel]);
+							const cancelSub = token.onCancellationRequested(() => carousel.dismiss(undefined));
+							const { answers } = await carousel.completion.p;
+							cancelSub.dispose();
+							const val = typeof answers?.['secret'] === 'string' ? answers['secret'] : '';
+							await this.hermesService.respondServerRequest(req.id, { value: val });
+							this.activityService.completeStep(taskId, stepId, val ? 'Submitted' : 'Skipped');
+						} finally {
+							activeCarousels.delete(reqKey);
+							this.activityService.setTaskPhase(taskId, 'Running');
+							endUserInputWait();
 						}
 					})().catch(() => undefined);
 				}
@@ -763,6 +984,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 			turnStore.add(this.hermesService.onDidReceiveRequestCancel(cancel => {
 				const reqKey = String(cancel.id);
+				const carousel = activeCarousels.get(reqKey);
+				if (carousel) {
+					activeCarousels.delete(reqKey);
+					carousel.dismiss(undefined);
+				}
 				const changeId = pendingServerRequests.get(reqKey);
 				if (changeId) {
 					pendingServerRequests.delete(reqKey);
@@ -913,39 +1139,66 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 						const snapPromise = preEditSnapshots.get(toolId);
 						preEditSnapshots.delete(toolId);
-						if (snapPromise && !explicitFailure && rootUri) {
-							postEditTasks.push((async () => {
-								const snap = await snapPromise;
-								if (!snap) {
-									return;
-								}
-								const existsAfter = await this.fileService.exists(snap.targetUri);
-								let op: 'create' | 'edit' | 'delete' = snap.existed ? 'edit' : 'create';
-								let proposedContent = '';
-								if (toolName === 'delete_file' || !existsAfter) {
-									op = 'delete';
-									proposedContent = '';
-								} else {
-									proposedContent = (await this.fileService.readFile(snap.targetUri)).value.toString();
-								}
-								if (proposedContent === snap.originalContent && op !== 'delete') {
-									return;
-								}
-								// Restore original workspace state on disk until user clicks Accept / Accept All
-								if (snap.existed) {
-									await this.fileService.writeFile(snap.targetUri, VSBuffer.fromString(snap.originalContent));
-								} else if (existsAfter) {
-									await this.fileService.del(snap.targetUri, { recursive: true });
-								}
-								const applyFn = buildApplyFnForStagedChange(
-									{ filePath: snap.relPath, operation: op, originalContent: snap.originalContent, proposedContent },
-									rootUri,
-									this.fileService,
-									this.bridgeService,
-								);
-								this.activityService.stageFileChange(taskId, snap.relPath, op, snap.originalContent, proposedContent, applyFn);
-								syncLiveMultiDiff();
-							})().catch(() => undefined));
+						if (!explicitFailure && rootUri && cwd) {
+							if (snapPromise && executionMode !== 'autoApply') {
+								postEditTasks.push((async () => {
+									const snap = await snapPromise;
+									if (!snap) {
+										return;
+									}
+									const existsAfter = await this.fileService.exists(snap.targetUri);
+									let op: 'create' | 'edit' | 'delete' = snap.existed ? 'edit' : 'create';
+									let proposedContent = '';
+									if (toolName === 'delete_file' || !existsAfter) {
+										op = 'delete';
+										proposedContent = '';
+									} else {
+										proposedContent = (await this.fileService.readFile(snap.targetUri)).value.toString();
+									}
+									if (proposedContent === snap.originalContent && op !== 'delete') {
+										return;
+									}
+									// Restore original workspace state on disk until user clicks Accept / Accept All (or always in Read-Only Mode)
+									if (snap.existed) {
+										await this.fileService.writeFile(snap.targetUri, VSBuffer.fromString(snap.originalContent));
+									} else if (existsAfter) {
+										await this.fileService.del(snap.targetUri, { recursive: true });
+									}
+									if (executionMode === 'readOnly') {
+										return;
+									}
+									const applyFn = buildApplyFnForStagedChange(
+										{ filePath: snap.relPath, operation: op, originalContent: snap.originalContent, proposedContent },
+										rootUri,
+										this.fileService,
+										this.bridgeService,
+									);
+									this.activityService.stageFileChange(taskId, snap.relPath, op, snap.originalContent, proposedContent, applyFn);
+									syncLiveMultiDiff();
+								})().catch(() => undefined));
+							} else if (!readOnlyToolNames.has(toolName) && turnBaselinePromise && this.bridgeService && executionMode !== 'autoApply') {
+								const bridgeSvc = this.bridgeService;
+								postEditTasks.push((async () => {
+									const baseline = await turnBaselinePromise;
+									if (!baseline) {
+										return;
+									}
+									const captured = await bridgeSvc.captureAndRestoreWorkspaceChanges(cwd, baseline, true);
+									if (executionMode === 'readOnly' || captured.length === 0) {
+										return;
+									}
+									for (const ch of captured) {
+										const applyFn = buildApplyFnForStagedChange(
+											{ filePath: ch.filePath, operation: ch.operation, originalContent: ch.originalContent, proposedContent: ch.proposedContent },
+											rootUri,
+											this.fileService,
+											bridgeSvc,
+										);
+										this.activityService.stageFileChange(taskId, ch.filePath, ch.operation, ch.originalContent, ch.proposedContent, applyFn);
+									}
+									syncLiveMultiDiff();
+								})().catch(() => undefined));
+							}
 						}
 
 						if (toolName === 'skill_view') {
@@ -1020,15 +1273,6 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 							const stagedForTask = this.activityService.getPendingFileChanges(taskId);
 							if (stagedForTask.length > 0) {
 								syncLiveMultiDiff();
-								const totalAdded = stagedForTask.reduce((s, c) => s + c.addedCount, 0);
-								const totalRemoved = stagedForTask.reduce((s, c) => s + c.removedCount, 0);
-								const reviewBar = new MarkdownString(
-									`\n\n---\n**${stagedForTask.length} File${stagedForTask.length === 1 ? '' : 's'} With Staged Changes** (\`+${totalAdded}\` / \`-${totalRemoved}\` — original workspace files unchanged)  \n` +
-									`[Review Diffs](command:${HERMES_REVIEW_CHANGES_COMMAND_ID}) · [✓ Accept All](command:${HERMES_APPROVE_CHANGE_COMMAND_ID}) · [✕ Reject All](command:${HERMES_REJECT_CHANGE_COMMAND_ID})\n\n`
-								);
-								reviewBar.isTrusted = { enabledCommands: [HERMES_REVIEW_CHANGES_COMMAND_ID, HERMES_APPROVE_CHANGE_COMMAND_ID, HERMES_REJECT_CHANGE_COMMAND_ID] };
-								progress([{ kind: 'markdownContent', content: reviewBar }]);
-								streamedTextLength += reviewBar.value.length;
 							}
 							if (usePlan && (stagedForTask.length > 0 || executedCommands.length > 0)) {
 								const summaryMd = this.buildFinalTaskSummaryMarkdown({
@@ -1263,6 +1507,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						{
 							activityService: this.activityService,
 							taskId,
+							executionMode: this.getExecutionMode(),
 							requestApproval: async req => {
 								if (usePlan) {
 									this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'approval_required', req.title);
@@ -1330,15 +1575,6 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			const stagedForTask = this.activityService.getPendingFileChanges(taskId);
 			if (stagedForTask.length > 0) {
 				syncLiveMultiDiff();
-				const totalAdded = stagedForTask.reduce((s, c) => s + c.addedCount, 0);
-				const totalRemoved = stagedForTask.reduce((s, c) => s + c.removedCount, 0);
-				const reviewBar = new MarkdownString(
-					`\n\n---\n**${stagedForTask.length} File${stagedForTask.length === 1 ? '' : 's'} With Staged Changes** (\`+${totalAdded}\` / \`-${totalRemoved}\` — original workspace files unchanged)  \n` +
-					`[Review Diffs](command:${HERMES_REVIEW_CHANGES_COMMAND_ID}) · [✓ Accept All](command:${HERMES_APPROVE_CHANGE_COMMAND_ID}) · [✕ Reject All](command:${HERMES_REJECT_CHANGE_COMMAND_ID})\n\n`
-				);
-				reviewBar.isTrusted = { enabledCommands: [HERMES_REVIEW_CHANGES_COMMAND_ID, HERMES_APPROVE_CHANGE_COMMAND_ID, HERMES_REJECT_CHANGE_COMMAND_ID] };
-				progress([{ kind: 'markdownContent', content: reviewBar }]);
-				totalResponseChars += reviewBar.value.length;
 			}
 
 			if (totalResponseChars === 0 || (usePlan && stagedForTask.length > 0)) {
@@ -1387,6 +1623,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		conversationId: string,
 		req: IHermesToolApprovalRequest,
 		token: CancellationToken,
+		onCreatedCarousel?: (carousel: ChatQuestionCarouselData) => void,
 	): Promise<{ approved: boolean; feedback?: string; scope: 'once' | 'session' | 'always' | 'deny' }> {
 		const existingScope = this.permissionManager.isAllowed(req.ruleKey, conversationId);
 		if (existingScope) {
@@ -1399,21 +1636,22 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				{
 					id: 'approval',
 					type: 'singleSelect',
-					title: localize('hermes.approvalTitle', "Allow {0}?", req.title),
+					title: localize('hermes.approvalTitle', "Permission required — Allow {0}?", req.title),
 					message: new MarkdownString(`**Reason:** ${req.reason}  \n**Working Directory:** \`${req.cwd}\``),
 					context: req.commandOrOperation,
 					allowFreeformInput: true,
 					defaultValue: 'once',
 					options: [
-						{ id: 'once', label: localize('hermes.allowOnce', "Yes, allow this time"), value: 'once' },
-						{ id: 'session', label: localize('hermes.allowSession', "Yes, always allow '{0}' in this conversation", req.ruleKey), value: 'session' },
-						{ id: 'always', label: localize('hermes.allowAlways', "Yes, always allow '{0}'", req.ruleKey), value: 'always' },
-						{ id: 'reject', label: localize('hermes.rejectOption', "No (tell the agent what to do instead)"), value: 'reject' },
+						{ id: 'once', label: localize('hermes.allowOnce', "Allow Once"), value: 'once' },
+						{ id: 'session', label: localize('hermes.allowSession', "Allow for This Session ('{0}')", req.ruleKey), value: 'session' },
+						{ id: 'always', label: localize('hermes.allowAlways', "Always Allow ('{0}')", req.ruleKey), value: 'always' },
+						{ id: 'reject', label: localize('hermes.rejectOption', "Reject (tell agent what to do instead)"), value: 'reject' },
 					],
 				},
 			],
 			true,
 		);
+		onCreatedCarousel?.(carousel);
 		progress([carousel]);
 
 		const cancelSub = token.onCancellationRequested(() => carousel.dismiss(undefined));
@@ -1533,6 +1771,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			const applyFn = buildApplyFnForStagedChange(item, root, this.fileService, this.bridgeService);
 			this.activityService.restorePendingChange(item, applyFn);
 		}
+	}
+
+	private getExecutionMode(): HermesExecutionMode {
+		const mode = this.configurationService.getValue<string>(HermesConfiguration.ExecutionMode);
+		return mode === 'autoApply' || mode === 'readOnly' ? mode : 'review';
 	}
 
 	private async revokeSavedPermissions(): Promise<void> {

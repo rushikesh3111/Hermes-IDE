@@ -79,10 +79,11 @@ export function shouldGenerateTaskPlan(prompt: string): boolean {
 	if (text.length < 90 && /^(hi|hello|hey|thanks|thank you|yes|no|ok|okay)\b/i.test(lower)) {
 		return false;
 	}
-	if (text.length < 140 && /^(what|who|when|where|why|how|is|are|can|does|do|did|answer with)\b/i.test(lower) && !/\b(create|edit|fix|implement|build|refactor|update|delete|test|run|write|add|remove|modify|install|debug|investigate)\b/i.test(lower)) {
+	const devActionPattern = /\b(create|edit|fix|implement|build|refactor|update|delete|test|run|write|add|remove|modify|install|debug|investigate|develop|design|setup|configure|integrate|migrate|optimize|support|feature|component|page|search|filter|workflow|bug|issue|file|service|endpoint|api)\b/i;
+	if (text.length < 140 && /^(what|who|when|where|why|how|is|are|can|does|do|did|answer with)\b/i.test(lower) && !devActionPattern.test(lower)) {
 		return false;
 	}
-	return /\b(create|edit|fix|implement|build|refactor|update|delete|test|run|write|add|remove|modify|install|debug|investigate|workflow|feature|bug|issue|file|component|service)\b/i.test(lower) || text.length >= 160;
+	return devActionPattern.test(lower) || text.length >= 120;
 }
 
 export function buildInitialTaskPlan(prompt: string): IHermesPlanStep[] {

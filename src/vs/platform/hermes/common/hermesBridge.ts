@@ -75,6 +75,15 @@ export interface IHermesStagedCommandFile {
 	readonly renameTo?: string;
 }
 
+export interface IHermesCapturedWorkspaceChange {
+	readonly filePath: string;
+	readonly operation: 'create' | 'edit' | 'delete';
+	readonly originalContent: string;
+	readonly proposedContent: string;
+}
+
+export type HermesWorkspaceSnapshot = Record<string, { readonly mtimeMs: number; readonly size: number; readonly content?: string }>;
+
 export interface IHermesHttpResponse<T = unknown> {
 	readonly status: number;
 	readonly ok: boolean;
@@ -105,6 +114,8 @@ export interface IHermesBridgeService {
 	configure(config: IHermesBridgeConfig): Promise<void>;
 	runCommand(cwd: string, command: string): Promise<IHermesCommandResult>;
 	runCommandInStagedOverlay(cwd: string, command: string, stagedFiles: readonly IHermesStagedCommandFile[]): Promise<IHermesCommandResult>;
+	snapshotWorkspaceFiles(cwd: string): Promise<HermesWorkspaceSnapshot>;
+	captureAndRestoreWorkspaceChanges(cwd: string, baseline: HermesWorkspaceSnapshot, restoreOriginals: boolean): Promise<readonly IHermesCapturedWorkspaceChange[]>;
 	resolveSafeWorkspacePath(workspaceRoot: string, targetPath: string): Promise<IHermesSafePathResult>;
 
 	gatewayConnect(url: string, authToken?: string): Promise<void>;

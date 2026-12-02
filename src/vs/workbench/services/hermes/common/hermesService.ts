@@ -9,7 +9,9 @@ import { createDecorator } from '../../../../platform/instantiation/common/insta
 
 export const IHermesService = createDecorator<IHermesService>('hermesService');
 
-export const enum HermesConfiguration {
+export type HermesExecutionMode = 'review' | 'autoApply' | 'readOnly';
+
+export enum HermesConfiguration {
 	GatewayUrl = 'hermes.gatewayUrl',
 	AuthToken = 'hermes.authToken',
 	AutoConnect = 'hermes.autoConnect',
@@ -18,9 +20,10 @@ export const enum HermesConfiguration {
 	ModelApiKey = 'hermes.modelApiKey',
 	BridgePort = 'hermes.bridgePort',
 	BridgeHost = 'hermes.bridgeHost',
+	ExecutionMode = 'hermes.executionMode',
 }
 
-export const enum HermesConnectionState {
+export enum HermesConnectionState {
 	Disconnected = 'disconnected',
 	Connecting = 'connecting',
 	Connected = 'connected',
