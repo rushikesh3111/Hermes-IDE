@@ -73,7 +73,7 @@ jobs:
               -e 's/@@NAME@@/hermes-ide/g' \
               resources/linux/code.desktop > "$STAGE/usr/share/applications/hermes-ide.desktop"
           printf 'Package: hermes-ide\nVersion: 1.0.0\nSection: devel\nPriority: optional\nArchitecture: amd64\nMaintainer: Hermes-IDE <dev@hermes-ide.local>\nDescription: Hermes-IDE — AI-Native Code Editor powered by Hermes Agent\n' > "$STAGE/DEBIAN/control"
-          dpkg-deb --build "$STAGE" release-artifacts/Hermes-IDE-linux-amd64.deb
+          dpkg-deb --root-owner-group --build "$STAGE" release-artifacts/Hermes-IDE-linux-amd64.deb
           rm -rf "$STAGE"
           test -s release-artifacts/Hermes-IDE-linux-x64.tar.gz
           test -s release-artifacts/Hermes-IDE-linux-amd64.deb
