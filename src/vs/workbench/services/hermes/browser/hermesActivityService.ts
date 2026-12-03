@@ -84,6 +84,7 @@ export interface IHermesPlanStep {
 
 export interface IHermesActivityTask {
 	readonly id: string;
+	readonly sessionResource?: string;
 	readonly title: string;
 	readonly modelId: string;
 	status: HermesActivityStatus;
@@ -110,6 +111,7 @@ export interface IDiffLine {
 export interface IHermesPendingChange {
 	readonly id: string;
 	taskId: string;
+	sessionResource?: string;
 	filePath: string;
 	operation: HermesPendingChangeOp;
 	renameTo?: string;
@@ -138,12 +140,12 @@ export interface IHermesActivityService {
 	readonly _serviceBrand: undefined;
 	readonly onDidChangeActivity: Event<void>;
 
-	getTasks(): readonly IHermesActivityTask[];
+	getTasks(sessionResource?: string): readonly IHermesActivityTask[];
 	getActiveTask(): IHermesActivityTask | undefined;
 	getCurrentPhase(): HermesActivityPhase;
 	getPendingChanges(): readonly IHermesPendingChange[];
 
-	startTask(title: string, modelId: string, onCancel?: () => void): string;
+	startTask(title: string, modelId: string, onCancel?: () => void, sessionResource?: string): string;
 	setTaskPhase(taskId: string, phase: HermesActivityPhase): void;
 	setTaskPlan(taskId: string, steps: readonly IHermesPlanStep[]): void;
 	updatePlanStep(taskId: string, stepId: string, status: HermesPlanStepStatus, detail?: string): void;
@@ -166,7 +168,7 @@ export interface IHermesActivityService {
 		options?: { renameTo?: string; rejectFn?: () => Promise<void> | void }
 	): IHermesPendingChange;
 	getStagedFile(filePath: string): IHermesPendingChange | undefined;
-	getPendingFileChanges(taskId?: string): readonly IHermesPendingChange[];
+	getPendingFileChanges(taskId?: string, sessionResource?: string): readonly IHermesPendingChange[];
 	getStagedOverlaySnapshot(): readonly IHermesStagedOverlayEntry[];
 	restorePendingChange(
 		entry: Pick<IHermesPendingChange, 'id' | 'taskId' | 'filePath' | 'operation' | 'renameTo' | 'originalContent' | 'proposedContent' | 'createdAt'>,
@@ -184,8 +186,8 @@ export interface IHermesActivityService {
 	): IHermesPendingChange;
 	approveChange(changeId: string): Promise<void>;
 	rejectChange(changeId: string): void;
-	approveAllPending(): Promise<void>;
-	rejectAllPending(): void;
+	approveAllPending(sessionResource?: string): Promise<void>;
+	rejectAllPending(sessionResource?: string): void;
 }
 
 /**
@@ -271,8 +273,8 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 	private readonly _cancelCallbacks = new Map<string, () => void>();
 	private _seq = 1;
 
-	getTasks(): readonly IHermesActivityTask[] {
-		return this._tasks;
+	getTasks(sessionResource?: string): readonly IHermesActivityTask[] {
+		return sessionResource ? this._tasks.filter(t => t.sessionResource === sessionResource) : this._tasks;
 	}
 
 	getActiveTask(): IHermesActivityTask | undefined {
@@ -294,10 +296,11 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		return this._pendingChanges;
 	}
 
-	startTask(title: string, modelId: string, onCancel?: () => void): string {
+	startTask(title: string, modelId: string, onCancel?: () => void, sessionResource?: string): string {
 		const id = `task-${this._seq++}`;
 		const task: IHermesActivityTask = {
 			id,
+			sessionResource,
 			title: title.trim().slice(0, 120) || 'Coding Task',
 			modelId,
 			status: 'running',
@@ -498,11 +501,12 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		);
 	}
 
-	getPendingFileChanges(taskId?: string): readonly IHermesPendingChange[] {
+	getPendingFileChanges(taskId?: string, sessionResource?: string): readonly IHermesPendingChange[] {
 		return this._pendingChanges.filter(c =>
 			c.status === 'pending'
 			&& c.operation !== 'command'
 			&& (!taskId || c.taskId === taskId)
+			&& (!sessionResource || c.sessionResource === sessionResource)
 		);
 	}
 
@@ -568,10 +572,12 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		}
 
 		const id = `change-${this._seq++}`;
+		const parentTask = this._tasks.find(t => t.id === taskId);
 		const { diffLines, addedCount, removedCount } = computeLineDiff(originalContent, proposedContent);
 		const change: IHermesPendingChange = {
 			id,
 			taskId,
+			sessionResource: parentTask?.sessionResource,
 			filePath: norm,
 			operation,
 			renameTo: options?.renameTo ? this.normalizeStagedPath(options.renameTo) : undefined,
@@ -639,10 +645,12 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		rejectFn?: () => Promise<void> | void
 	): IHermesPendingChange {
 		const id = `change-${this._seq++}`;
+		const parentTask = this._tasks.find(t => t.id === taskId);
 		const { diffLines, addedCount, removedCount } = computeLineDiff(originalContent, proposedContent);
 		const change: IHermesPendingChange = {
 			id,
 			taskId,
+			sessionResource: parentTask?.sessionResource,
 			filePath,
 			operation,
 			originalContent,
@@ -726,15 +734,19 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		}
 	}
 
-	async approveAllPending(): Promise<void> {
-		const pending = this._pendingChanges.filter(c => c.status === 'pending').map(c => c.id);
+	async approveAllPending(sessionResource?: string): Promise<void> {
+		const pending = this._pendingChanges
+			.filter(c => c.status === 'pending' && (!sessionResource || c.sessionResource === sessionResource))
+			.map(c => c.id);
 		for (const id of pending) {
 			await this.approveChange(id);
 		}
 	}
 
-	rejectAllPending(): void {
-		const pending = this._pendingChanges.filter(c => c.status === 'pending').map(c => c.id);
+	rejectAllPending(sessionResource?: string): void {
+		const pending = this._pendingChanges
+			.filter(c => c.status === 'pending' && (!sessionResource || c.sessionResource === sessionResource))
+			.map(c => c.id);
 		for (const id of pending) {
 			this.rejectChange(id);
 		}

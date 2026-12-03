@@ -420,10 +420,20 @@ export class ChatAgentService extends Disposable implements IChatAgentService {
 		data.isDynamic = true;
 		const agent = { data, impl: agentImpl };
 		this._agents.set(data.id, agent);
+		if (data.isDefault) {
+			this._hasDefaultAgent.set(true);
+		}
+		this._updateAgentsContextKeys();
+		this._updateContextKeys();
 		this._onDidChangeAgents.fire(new MergedChatAgent(data, agentImpl));
 
 		return toDisposable(() => {
 			this._agents.delete(data.id);
+			if (data.isDefault) {
+				this._hasDefaultAgent.set(Iterable.some(this._agents.values(), a => a.data.isDefault && !!a.impl));
+			}
+			this._updateAgentsContextKeys();
+			this._updateContextKeys();
 			this._onDidChangeAgents.fire(undefined);
 		});
 	}

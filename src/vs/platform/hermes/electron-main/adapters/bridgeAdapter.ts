@@ -98,6 +98,44 @@ export function isTransientStatus(status: number): boolean {
 }
 
 /**
+ * Guards initial response headers and idle gaps between stream chunks without
+ * killing long-running, actively streaming LLM responses at a fixed wall-clock cap.
+ */
+export class StreamTimeoutController {
+	private readonly _controller = new AbortController();
+	private _timer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor(
+		private readonly initialTimeoutMs = 90_000,
+		private readonly idleTimeoutMs = 180_000,
+	) {
+		this.arm(this.initialTimeoutMs);
+	}
+
+	get signal(): AbortSignal {
+		return this._controller.signal;
+	}
+
+	touch(): void {
+		this.arm(this.idleTimeoutMs);
+	}
+
+	dispose(): void {
+		if (this._timer) {
+			clearTimeout(this._timer);
+			this._timer = undefined;
+		}
+	}
+
+	private arm(ms: number): void {
+		this.dispose();
+		this._timer = setTimeout(() => {
+			this._controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+		}, ms);
+	}
+}
+
+/**
  * Shared OpenAI-compatible HTTP forwarding helper for streaming SSE and JSON responses.
  * Retries transient 429/503/network errors with exponential backoff before failing.
  */
@@ -119,6 +157,7 @@ export async function forwardOpenAICompatibleRequest(
 	let lastMessage = 'Upstream request failed';
 
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		const timeoutCtrl = new StreamTimeoutController();
 		let upstream: Response;
 		try {
 			upstream = await fetch(endpointUrl, {
@@ -128,9 +167,10 @@ export async function forwardOpenAICompatibleRequest(
 					...headers,
 				},
 				body: JSON.stringify(body),
-				signal: AbortSignal.timeout(60000),
+				signal: timeoutCtrl.signal,
 			});
 		} catch (err) {
+			timeoutCtrl.dispose();
 			const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
 			lastStatus = isTimeout ? 408 : 502;
 			lastIsRateLimit = false;
@@ -144,6 +184,7 @@ export async function forwardOpenAICompatibleRequest(
 
 		if (upstream.ok) {
 			if (isStream && upstream.body) {
+				timeoutCtrl.touch();
 				res.writeHead(200, {
 					'Content-Type': 'text/event-stream; charset=utf-8',
 					'Cache-Control': 'no-cache',
@@ -156,21 +197,30 @@ export async function forwardOpenAICompatibleRequest(
 						if (done) {
 							break;
 						}
+						timeoutCtrl.touch();
 						if (value) {
 							res.write(Buffer.from(value));
 						}
 					}
+				} catch (streamErr) {
+					const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+					res.write(`data: ${JSON.stringify({ error: { message: `Stream interrupted: ${msg}`, code: 502 } })}\n\n`);
+					res.write('data: [DONE]\n\n');
 				} finally {
+					timeoutCtrl.dispose();
 					res.end();
 				}
 				return { ok: true, status: 200, isRateLimit: false, message: '' };
 			}
 
+			timeoutCtrl.dispose();
 			const text = await upstream.text();
 			res.writeHead(200, { 'Content-Type': 'application/json' });
 			res.end(text);
 			return { ok: true, status: 200, isRateLimit: false, message: '' };
 		}
+
+		timeoutCtrl.dispose();
 
 		const rawText = await upstream.text().catch(() => upstream.statusText);
 		let parsedMsg = rawText || upstream.statusText;

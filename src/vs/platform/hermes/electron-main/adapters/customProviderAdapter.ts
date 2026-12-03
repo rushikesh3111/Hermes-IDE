@@ -12,7 +12,7 @@ import {
 	IHermesCustomProviderConfig,
 	IHermesCustomProviderTestResult,
 } from '../../common/hermesBridge.js';
-import { classifyProviderError, forwardOpenAICompatibleRequest, IBridgeAdapter, IBridgeForwardOptions, IBridgeForwardResult } from './bridgeAdapter.js';
+import { classifyProviderError, forwardOpenAICompatibleRequest, IBridgeAdapter, IBridgeForwardOptions, IBridgeForwardResult, StreamTimeoutController } from './bridgeAdapter.js';
 
 export const CUSTOM_MODEL_PREFIX = 'custom/';
 
@@ -407,15 +407,17 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 			...(tools && tools.length > 0 ? { tools } : {}),
 		};
 
+		const timeoutCtrl = new StreamTimeoutController();
 		let upstream: Response;
 		try {
 			upstream = await fetch(endpoint, {
 				method: 'POST',
 				headers,
 				body: JSON.stringify(payload),
-				signal: AbortSignal.timeout(60000),
+				signal: timeoutCtrl.signal,
 			});
 		} catch (err) {
+			timeoutCtrl.dispose();
 			const msg = err instanceof Error ? err.message : String(err);
 			const classified = classifyProviderError(502, msg);
 			if (!options?.deferErrorResponse && !res.headersSent) {
@@ -427,6 +429,7 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 		}
 
 		if (!upstream.ok) {
+			timeoutCtrl.dispose();
 			const raw = await upstream.text().catch(() => upstream.statusText);
 			let parsedMsg = raw;
 			try {
@@ -467,6 +470,7 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 		}
 
 		if (!isStream || !upstream.body) {
+			timeoutCtrl.dispose();
 			const json = await upstream.json() as {
 				content?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: unknown }>;
 			};
@@ -492,6 +496,7 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 			return { ok: true, status: 200, isRateLimit: false, message: '' };
 		}
 
+		timeoutCtrl.touch();
 		res.writeHead(200, {
 			'Content-Type': 'text/event-stream; charset=utf-8',
 			'Cache-Control': 'no-cache',
@@ -509,6 +514,7 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 				if (done) {
 					break;
 				}
+				timeoutCtrl.touch();
 				buffer += decoder.decode(value, { stream: true });
 				const lines = buffer.split(/\r?\n/);
 				buffer = lines.pop() ?? '';
@@ -585,7 +591,12 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 				}
 			}
 			res.write('data: [DONE]\n\n');
+		} catch (streamErr) {
+			const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+			res.write(`data: ${JSON.stringify({ error: { message: `Stream interrupted: ${msg}`, code: 502 } })}\n\n`);
+			res.write('data: [DONE]\n\n');
 		} finally {
+			timeoutCtrl.dispose();
 			res.end();
 		}
 		return { ok: true, status: 200, isRateLimit: false, message: '' };

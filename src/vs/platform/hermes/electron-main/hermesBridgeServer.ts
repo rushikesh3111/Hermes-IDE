@@ -71,6 +71,7 @@ export class HermesBridgeServer extends Disposable {
 		});
 
 		this._server = server;
+		server.requestTimeout = 0;
 
 		const listenOn = (port: number) => new Promise<number>((resolve, reject) => {
 			const onError = (err: NodeJS.ErrnoException) => {

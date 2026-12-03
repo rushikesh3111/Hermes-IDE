@@ -27,6 +27,7 @@ export class HermesFileReviewWidget extends Disposable {
 		private readonly commandService: ICommandService,
 		private readonly configurationService: IConfigurationService,
 		private readonly onVisibilityChange?: (visible: boolean) => void,
+		private readonly getSessionResource?: () => string | undefined,
 	) {
 		super();
 
@@ -49,6 +50,10 @@ export class HermesFileReviewWidget extends Disposable {
 		this.render();
 	}
 
+	refresh(): void {
+		this.render();
+	}
+
 	private getExecutionMode(): HermesExecutionMode {
 		const val = this.configurationService.getValue<string>(HermesConfiguration.ExecutionMode);
 		return val === 'autoApply' || val === 'readOnly' ? val : 'review';
@@ -58,7 +63,8 @@ export class HermesFileReviewWidget extends Disposable {
 		this._renderStore.clear();
 		dom.clearNode(this.domNode);
 
-		const pendingFiles = this.activityService.getPendingFileChanges();
+		const sessionResource = this.getSessionResource?.();
+		const pendingFiles = this.activityService.getPendingFileChanges(undefined, sessionResource);
 		const activeTask = this.activityService.getActiveTask();
 		const shouldShow = pendingFiles.length > 0;
 
@@ -199,12 +205,12 @@ export class HermesFileReviewWidget extends Disposable {
 
 		const rejectAllBtn = this.makeButton(footerBtns, localize('hermes.rejectAllBtn', "Reject All"), 'secondary');
 		this._renderStore.add(dom.addDisposableListener(rejectAllBtn, dom.EventType.CLICK, () => {
-			this.activityService.rejectAllPending();
+			this.activityService.rejectAllPending(sessionResource);
 		}));
 
 		const acceptAllBtn = this.makeButton(footerBtns, localize('hermes.acceptAllBtn', "Accept All"), 'primary');
 		this._renderStore.add(dom.addDisposableListener(acceptAllBtn, dom.EventType.CLICK, () => {
-			this.activityService.approveAllPending().catch(() => undefined);
+			this.activityService.approveAllPending(sessionResource).catch(() => undefined);
 		}));
 	}
 

@@ -635,6 +635,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 	private readonly attachedContextElements = new Map<string, HTMLElement>();
 
 	private chatEditingSessionWidgetContainer!: HTMLElement;
+	private _hermesFileReviewWidget: HermesFileReviewWidget | undefined;
 	private chatInputTodoListWidgetContainer!: HTMLElement;
 	private chatArtifactsWidgetContainer!: HTMLElement;
 	private chatGettingStartedTipContainer!: HTMLElement;
@@ -3891,6 +3892,7 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 			// this pool is restored
 			this.reinitializeIfOutsidePool(() => this.initSelectedModel());
 		}
+		this._hermesFileReviewWidget?.refresh();
 	}
 
 	private restorePerTypeModelAfterViewModelAssignment(): void {
@@ -4060,8 +4062,10 @@ export class ChatInputPart extends Disposable implements IHistoryNavigationWidge
 					dom.setVisibility(visible, hermesFileReviewContainer);
 					setChatInputStackSlot(hermesFileReviewContainer, visible ? ChatInputStackSlot.Docked : ChatInputStackSlot.Empty);
 					this._onDidChangeHeight?.fire();
-				}
+				},
+				() => this.getCurrentSessionResource()?.toString(),
 			));
+			this._hermesFileReviewWidget = reviewWidget;
 			hermesFileReviewContainer.appendChild(reviewWidget.domNode);
 		} catch (err) {
 			this.logService?.warn('[hermes-file-review-dock] Failed to mount review widget:', err);

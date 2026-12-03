@@ -396,7 +396,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	private readonly _llmProviderStatusBarEntry: IStatusbarEntryAccessor;
 	private readonly bridgeService: IHermesBridgeService | undefined;
 	private readonly permissionManager: HermesPermissionManager;
-	private _activeSessionId: string | undefined;
+	private readonly _gatewaySessionsByResource = new Map<string, string>();
 	private _lastFailedTask: { message: string; sessionResource: URI; modelId?: string } | undefined;
 
 	constructor(
@@ -527,7 +527,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 		this._register(this.hermesService.onDidChangeConnectionState(state => {
 			if (state !== HermesConnectionState.Connected) {
-				this._activeSessionId = undefined;
+				this._gatewaySessionsByResource.clear();
 			} else {
 				this.syncBridgeToHermes().catch(() => undefined);
 			}
@@ -744,10 +744,12 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		const rootUri = folders.length > 0 ? folders[0].uri : undefined;
 		const cwd = rootUri ? rootUri.fsPath : undefined;
 
-		if (!this._activeSessionId) {
-			this._activeSessionId = await this.hermesService.createSession(cwd);
+		const sessionKey = request.sessionResource.toString();
+		let sessionId = this._gatewaySessionsByResource.get(sessionKey);
+		if (!sessionId) {
+			sessionId = await this.hermesService.createSession(cwd);
+			this._gatewaySessionsByResource.set(sessionKey, sessionId);
 		}
-		const sessionId = this._activeSessionId;
 
 		// Sync selected model to Hermes session before running the turn
 		await this.syncBridgeToHermes(request.userSelectedModelId, sessionId).catch(() => undefined);
@@ -755,7 +757,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		const startedAt = Date.now();
 		const taskId = this.activityService.startTask(request.message, 'hermes-agent', () => {
 			this.hermesService.interruptSession(sessionId).catch(() => undefined);
-		});
+		}, sessionKey);
 		this.viewsService.openView(HERMES_ACTIVITY_VIEW_ID, false).catch(() => undefined);
 
 		const usePlan = shouldGenerateTaskPlan(request.message);
@@ -1472,7 +1474,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		const linkedCts = new CancellationTokenSource(token);
 		const startedAt = Date.now();
 		const conversationId = request.sessionResource.toString();
-		const taskId = this.activityService.startTask(request.message, modelId, () => linkedCts.cancel());
+		const taskId = this.activityService.startTask(request.message, modelId, () => linkedCts.cancel(), conversationId);
 		this.viewsService.openView(HERMES_ACTIVITY_VIEW_ID, false).catch(() => undefined);
 
 		const usePlan = shouldGenerateTaskPlan(request.message);
@@ -1929,7 +1931,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			actions.push(`[↻ Retry Task](command:${HERMES_RETRY_LAST_TASK_COMMAND_ID})`);
 		}
 		actions.push(`[⇄ Switch Model](command:${HERMES_SWITCH_MODEL_COMMAND_ID})`);
-		actions.push(`[$(plug) Configure Provider](command:${HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID})`);
+		actions.push(`[🔌 Configure Provider](command:${HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID})`);
 		if (!classified.isAuthRequired) {
 			actions.push(`[🔑 Configure API Key](command:${HERMES_CONFIGURE_API_KEY_COMMAND_ID})`);
 		}
@@ -2009,7 +2011,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			this.notificationService.info(localize('hermes.engineSwitched', "Switched Hermes model engine to {0}.", next));
 		} else if (picked.modelId) {
 			if (this.hermesService.connectionState === HermesConnectionState.Connected) {
-				await this.syncBridgeToHermes(`${HERMES_VENDOR_ID}/${picked.modelId}`, this._activeSessionId);
+				const activeKey = this._lastFailedTask?.sessionResource.toString();
+				const activeGatewaySessionId = activeKey ? this._gatewaySessionsByResource.get(activeKey) : undefined;
+				await this.syncBridgeToHermes(`${HERMES_VENDOR_ID}/${picked.modelId}`, activeGatewaySessionId);
 			}
 			this.notificationService.info(localize('hermes.modelSelectedInfo', "Selected {0}. Click Retry Task or select it in the Chat model picker.", picked.label));
 		}
