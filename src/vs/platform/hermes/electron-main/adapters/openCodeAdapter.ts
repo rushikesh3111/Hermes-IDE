@@ -9,7 +9,7 @@ import type * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { HermesModelEngine, IHermesBridgeError, IHermesBridgeModel } from '../../common/hermesBridge.js';
-import { forwardOpenAICompatibleRequest, IBridgeAdapter, sanitizeModelDisplayName } from './bridgeAdapter.js';
+import { classifyProviderError, forwardOpenAICompatibleRequest, getRetryDelayMs, IBridgeAdapter, isTransientStatus, sanitizeModelDisplayName } from './bridgeAdapter.js';
 
 const OPENCODE_CLOUD_URL = 'https://opencode.ai/zen/v1';
 
@@ -273,31 +273,85 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 			}
 			const sess = await sessResp.json() as { id: string };
 
-			const msgResp = await fetch(`${serveUrl}/session/${sess.id}/message`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					model: { providerID: 'opencode', modelID: modelId },
-					system: systemPrompt,
-					tools: { bash: false, edit: false, write: false, patch: false, multiedit: false, read: false, glob: false, grep: false, list: false },
-					parts: [{ type: 'text', text: promptText }],
-				}),
-			});
+			let msgResp: Response | undefined;
+			let lastErrText = '';
+			let lastStatus = 502;
+			for (let attempt = 0; attempt <= 2; attempt++) {
+				msgResp = await fetch(`${serveUrl}/session/${sess.id}/message`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						model: { providerID: 'opencode', modelID: modelId },
+						system: systemPrompt,
+						tools: { bash: false, edit: false, write: false, patch: false, multiedit: false, read: false, glob: false, grep: false, list: false },
+						parts: [{ type: 'text', text: promptText }],
+					}),
+				});
+				if (msgResp.ok) {
+					break;
+				}
+				lastStatus = msgResp.status;
+				lastErrText = await msgResp.text().catch(() => msgResp?.statusText ?? 'Upstream error');
+				const classified = classifyProviderError(lastStatus, lastErrText);
+				if (isTransientStatus(lastStatus) && !classified.isAuthRequired && attempt < 2) {
+					await new Promise(r => setTimeout(r, getRetryDelayMs(attempt, msgResp!.headers.get('retry-after'))));
+					continue;
+				}
+				break;
+			}
 
-			if (!msgResp.ok) {
-				const errText = await msgResp.text().catch(() => msgResp.statusText);
-				const isRateLimit = msgResp.status === 429;
-				onError({ engine: this.engine, code: msgResp.status, message: errText, isRateLimit });
-				res.writeHead(msgResp.status, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({ error: { message: errText, code: msgResp.status } }));
+			if (!msgResp || !msgResp.ok) {
+				const classified = classifyProviderError(lastStatus, lastErrText || 'Provider request failed');
+				onError({
+					engine: this.engine,
+					code: lastStatus,
+					message: classified.cleanMessage,
+					isRateLimit: classified.isRateLimit,
+					isAuthRequired: classified.isAuthRequired,
+					errorType: classified.errorType,
+				});
+				res.writeHead(lastStatus, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({
+					error: {
+						message: classified.cleanMessage,
+						code: lastStatus,
+						type: classified.errorType,
+						isRateLimit: classified.isRateLimit,
+						isAuthRequired: classified.isAuthRequired,
+					},
+				}));
 				return;
 			}
 
-			const msgJson = await msgResp.json() as { parts?: Array<{ type?: string; text?: string }> };
+			const msgJson = await msgResp.json() as { error?: { message?: string; code?: number }; parts?: Array<{ type?: string; text?: string }> };
 			const replyText = (msgJson.parts ?? [])
 				.filter(p => p.type === 'text' && typeof p.text === 'string')
 				.map(p => p.text!)
 				.join('');
+			const inlineErr = msgJson.error?.message || (!replyText && /allowance|without signing in|\/login|rate.?limit/i.test(JSON.stringify(msgJson)) ? JSON.stringify(msgJson) : '');
+			if (inlineErr) {
+				const errStatus = typeof msgJson.error?.code === 'number' ? msgJson.error.code : 429;
+				const classified = classifyProviderError(errStatus, inlineErr);
+				onError({
+					engine: this.engine,
+					code: errStatus,
+					message: classified.cleanMessage,
+					isRateLimit: classified.isRateLimit,
+					isAuthRequired: classified.isAuthRequired,
+					errorType: classified.errorType,
+				});
+				res.writeHead(errStatus, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({
+					error: {
+						message: classified.cleanMessage,
+						code: errStatus,
+						type: classified.errorType,
+						isRateLimit: classified.isRateLimit,
+						isAuthRequired: classified.isAuthRequired,
+					},
+				}));
+				return;
+			}
 
 			if (isStream) {
 				res.writeHead(200, {

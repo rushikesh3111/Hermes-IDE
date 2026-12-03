@@ -23,11 +23,16 @@ export interface IHermesBridgeModel {
 	readonly supportsTools: boolean;
 }
 
+export type HermesProviderErrorType = 'rate_limit' | 'auth_required' | 'transient' | 'other';
+
 export interface IHermesBridgeError {
 	readonly engine: HermesModelEngine;
 	readonly code: number;
 	readonly message: string;
 	readonly isRateLimit: boolean;
+	readonly isAuthRequired?: boolean;
+	readonly errorType?: HermesProviderErrorType;
+	readonly retryAfterSeconds?: number;
 }
 
 export interface IHermesBridgeConfig {

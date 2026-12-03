@@ -146,15 +146,32 @@ export class HermesLanguageModelProvider extends Disposable implements ILanguage
 			cancelSub.dispose();
 			const errText = await response.text().catch(() => response.statusText);
 			let cleanMessage = errText || `Hermes model request failed (${response.status})`;
+			let errorType: string | undefined;
+			let isRateLimit = response.status === 429;
+			let isAuthRequired = response.status === 401 || response.status === 403;
 			try {
 				const parsed = JSON.parse(errText);
 				if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) {
 					cleanMessage = parsed.error.message.trim();
 				}
+				if (typeof parsed?.error?.type === 'string') {
+					errorType = parsed.error.type;
+				}
+				if (typeof parsed?.error?.isRateLimit === 'boolean') {
+					isRateLimit = parsed.error.isRateLimit;
+				}
+				if (typeof parsed?.error?.isAuthRequired === 'boolean') {
+					isAuthRequired = parsed.error.isAuthRequired;
+				}
 			} catch {
 				// keep raw text if not JSON
 			}
-			throw new Error(cleanMessage);
+			const err = new Error(cleanMessage) as Error & { statusCode?: number; errorType?: string; isRateLimit?: boolean; isAuthRequired?: boolean };
+			err.statusCode = response.status;
+			err.errorType = errorType;
+			err.isRateLimit = isRateLimit;
+			err.isAuthRequired = isAuthRequired;
+			throw err;
 		}
 
 		const reader = response.body.getReader();

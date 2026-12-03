@@ -67,6 +67,32 @@ export function extractCommandRule(command: string): string {
 }
 
 /**
+ * Detects if text is an echoed LLM provider error / rate-limit / auth notice rather than a real user prompt.
+ */
+export function isProviderErrorMessage(text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed || trimmed.length > 500) {
+		return false;
+	}
+	return /^(?:@hermes\s+)?(?:you've used up the allowance|hermes model engine|hermes model request failed|http\s*429|rate limit exceeded|authentication required|invalid api key)/i.test(trimmed)
+		|| (/without signing in/i.test(trimmed) && /allowance|refreshes in|sign in/i.test(trimmed));
+}
+
+export function classifyClientProviderError(err: unknown): { isAuthRequired: boolean; isRateLimit: boolean; message: string } {
+	const obj = err && typeof err === 'object' ? err as { message?: unknown; isAuthRequired?: unknown; isRateLimit?: unknown; statusCode?: unknown } : undefined;
+	const rawMsg = err instanceof Error ? err.message : (typeof obj?.message === 'string' ? obj.message : String(err));
+	const msg = rawMsg.replace(/\s*To sign in:\s*\/login\.?/gi, '').trim();
+	const isAuthRequired = obj?.isAuthRequired === true
+		|| obj?.statusCode === 401
+		|| obj?.statusCode === 403
+		|| /\b(without signing in|sign in|unauthorized|invalid.*api.?key|missing.*api.?key|authentication required)\b|\/login/i.test(rawMsg);
+	const isRateLimit = obj?.isRateLimit === true
+		|| obj?.statusCode === 429
+		|| /\b(allowance|rate.?limit|too many requests|quota|refreshes in)\b/i.test(rawMsg);
+	return { isAuthRequired, isRateLimit, message: msg };
+}
+
+/**
  * Determines whether a user prompt warrants a structured multi-step task plan.
  * Simple Q&A or yes/no questions skip unnecessary task plans.
  */

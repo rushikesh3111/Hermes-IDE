@@ -4,13 +4,41 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type * as http from 'http';
-import { HermesModelEngine, IHermesBridgeError, IHermesBridgeModel } from '../../common/hermesBridge.js';
+import { HermesModelEngine, HermesProviderErrorType, IHermesBridgeError, IHermesBridgeModel } from '../../common/hermesBridge.js';
 
 export interface IBridgeForwardResult {
 	readonly ok: boolean;
 	readonly status: number;
 	readonly isRateLimit: boolean;
+	readonly isAuthRequired?: boolean;
+	readonly errorType?: HermesProviderErrorType;
 	readonly message: string;
+}
+
+export function classifyProviderError(status: number, rawMessage: string): {
+	errorType: HermesProviderErrorType;
+	isRateLimit: boolean;
+	isAuthRequired: boolean;
+	cleanMessage: string;
+} {
+	const msg = rawMessage.trim();
+	const isAuthMsg = /\b(without signing in|sign in|unauthorized|invalid.*api.?key|missing.*api.?key|authentication required|forbidden)\b|\/login/i.test(msg);
+	const isRateMsg = /\b(allowance|rate.?limit|too many requests|quota|refreshes in)\b/i.test(msg);
+	const isAuthRequired = status === 401 || status === 403 || isAuthMsg;
+	const isRateLimit = status === 429 || isRateMsg;
+	const errorType: HermesProviderErrorType = isAuthRequired
+		? 'auth_required'
+		: isRateLimit
+			? 'rate_limit'
+			: isTransientStatus(status)
+				? 'transient'
+				: 'other';
+
+	const cleanMessage = msg
+		.replace(/\s*To sign in:\s*\/login\.?/gi, ' Configure a Hermes Model API Key or switch models to continue.')
+		.trim();
+
+	return { errorType, isRateLimit, isAuthRequired, cleanMessage: cleanMessage || `Provider request failed (${status})` };
 }
 
 export interface IBridgeForwardOptions {
@@ -153,24 +181,48 @@ export async function forwardOpenAICompatibleRequest(
 			// keep raw text
 		}
 
+		const classified = classifyProviderError(upstream.status, parsedMsg);
 		lastStatus = upstream.status;
-		lastIsRateLimit = upstream.status === 429;
-		lastMessage = parsedMsg;
+		lastIsRateLimit = classified.isRateLimit;
+		lastMessage = classified.cleanMessage;
 
 		// Only retry transient errors (429, 408, 500, 502, 503, 504); never retry 400/401/403/404
-		if (isTransientStatus(upstream.status) && attempt < maxRetries) {
+		if (isTransientStatus(upstream.status) && !classified.isAuthRequired && attempt < maxRetries) {
 			await sleep(getRetryDelayMs(attempt, upstream.headers.get('retry-after')));
 			continue;
 		}
 		break;
 	}
 
+	const finalClassified = classifyProviderError(lastStatus, lastMessage);
 	if (!deferErrorResponse) {
-		onError({ engine, code: lastStatus, message: lastMessage, isRateLimit: lastIsRateLimit });
+		onError({
+			engine,
+			code: lastStatus,
+			message: finalClassified.cleanMessage,
+			isRateLimit: finalClassified.isRateLimit,
+			isAuthRequired: finalClassified.isAuthRequired,
+			errorType: finalClassified.errorType,
+		});
 		if (!res.headersSent) {
 			res.writeHead(lastStatus, { 'Content-Type': 'application/json' });
 		}
-		res.end(JSON.stringify({ error: { message: lastMessage, type: lastIsRateLimit ? 'rate_limit_error' : 'upstream_error', code: lastStatus } }));
+		res.end(JSON.stringify({
+			error: {
+				message: finalClassified.cleanMessage,
+				type: finalClassified.errorType,
+				code: lastStatus,
+				isRateLimit: finalClassified.isRateLimit,
+				isAuthRequired: finalClassified.isAuthRequired,
+			},
+		}));
 	}
-	return { ok: false, status: lastStatus, isRateLimit: lastIsRateLimit, message: lastMessage };
+	return {
+		ok: false,
+		status: lastStatus,
+		isRateLimit: finalClassified.isRateLimit,
+		isAuthRequired: finalClassified.isAuthRequired,
+		errorType: finalClassified.errorType,
+		message: finalClassified.cleanMessage,
+	};
 }

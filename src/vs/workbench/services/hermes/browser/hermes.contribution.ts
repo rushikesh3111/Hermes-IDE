@@ -31,7 +31,7 @@ import { IWorkspaceContextService } from '../../../../platform/workspace/common/
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { MultiDiffEditorInput } from '../../../contrib/multiDiffEditor/browser/multiDiffEditorInput.js';
 import { MultiDiffEditorItem } from '../../../contrib/multiDiffEditor/browser/multiDiffSourceResolverService.js';
-import { IChatMultiDiffInnerData, IChatProgress } from '../../../contrib/chat/common/chatService/chatService.js';
+import { IChatMultiDiffInnerData, IChatProgress, IChatService } from '../../../contrib/chat/common/chatService/chatService.js';
 import { ChatQuestionCarouselData } from '../../../contrib/chat/common/model/chatProgressTypes/chatQuestionCarouselData.js';
 import { ChatAgentLocation, ChatModeKind } from '../../../contrib/chat/common/constants.js';
 import { ChatMessageRole, IChatMessage, IChatResponseToolUsePart, ILanguageModelsService } from '../../../contrib/chat/common/languageModels.js';
@@ -52,10 +52,12 @@ import {
 	buildInitialTaskPlan,
 	buildMultiDiffInnerData,
 	buildStagedDiffUri,
+	classifyClientProviderError,
 	extractCommandRule,
 	HERMES_STAGED_SCHEME,
 	HermesPermissionManager,
 	HermesStagedContentProvider,
+	isProviderErrorMessage,
 	loadSerializedStagedChanges,
 	parseStagedDiffUri,
 	saveStagedChangesToStorage,
@@ -70,6 +72,9 @@ export const HERMES_APPROVE_CHANGE_COMMAND_ID = 'hermes.approveChange';
 export const HERMES_REJECT_CHANGE_COMMAND_ID = 'hermes.rejectChange';
 export const HERMES_REVIEW_CHANGES_COMMAND_ID = 'hermes.reviewChanges';
 export const HERMES_REVOKE_PERMISSIONS_COMMAND_ID = 'hermes.revokePermissions';
+export const HERMES_CONFIGURE_API_KEY_COMMAND_ID = 'hermes.configureApiKey';
+export const HERMES_RETRY_LAST_TASK_COMMAND_ID = 'hermes.retryLastTask';
+export const HERMES_SWITCH_MODEL_COMMAND_ID = 'hermes.switchModel';
 export const HERMES_AGENT_ID = 'hermes.agent';
 
 const configurationRegistry = Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration);
@@ -388,10 +393,12 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	private readonly bridgeService: IHermesBridgeService | undefined;
 	private readonly permissionManager: HermesPermissionManager;
 	private _activeSessionId: string | undefined;
+	private _lastFailedTask: { message: string; sessionResource: URI; modelId?: string } | undefined;
 
 	constructor(
 		@IHermesService private readonly hermesService: IHermesService,
 		@IChatAgentService private readonly chatAgentService: IChatAgentService,
+		@IChatService private readonly chatService: IChatService,
 		@ILanguageModelsService private readonly languageModelsService: ILanguageModelsService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@INotificationService private readonly notificationService: INotificationService,
@@ -430,6 +437,48 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 			override async run(): Promise<void> {
 				await contrib.revokeSavedPermissions();
+			}
+		}));
+
+		this._register(registerAction2(class ConfigureHermesApiKeyAction extends Action2 {
+			constructor() {
+				super({
+					id: HERMES_CONFIGURE_API_KEY_COMMAND_ID,
+					title: localize2('hermes.configureApiKey', "Hermes: Sign In / Configure Model API Key..."),
+					f1: true,
+				});
+			}
+
+			override async run(): Promise<void> {
+				await contrib.configureModelApiKey();
+			}
+		}));
+
+		this._register(registerAction2(class RetryHermesTaskAction extends Action2 {
+			constructor() {
+				super({
+					id: HERMES_RETRY_LAST_TASK_COMMAND_ID,
+					title: localize2('hermes.retryLastTask', "Hermes: Retry Last Failed Task"),
+					f1: true,
+				});
+			}
+
+			override async run(): Promise<void> {
+				await contrib.retryLastFailedTask();
+			}
+		}));
+
+		this._register(registerAction2(class SwitchHermesModelAction extends Action2 {
+			constructor() {
+				super({
+					id: HERMES_SWITCH_MODEL_COMMAND_ID,
+					title: localize2('hermes.switchModel', "Hermes: Switch Model..."),
+					f1: true,
+				});
+			}
+
+			override async run(): Promise<void> {
+				await contrib.switchHermesModel();
 			}
 		}));
 
@@ -489,21 +538,31 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			}));
 
 			this._register(this.bridgeService.onDidProviderError(err => {
-				const reason = err.isRateLimit
-					? localize('hermes.rateLimitError', "Hermes model engine hit a rate limit ({0}). Switch to the other engine to continue.", err.message)
-					: localize('hermes.engineError', "Hermes model engine error ({0}): {1}", err.code, err.message);
+				const reason = err.isAuthRequired
+					? localize('hermes.authRequiredError', "Hermes model provider requires authentication or reached its anonymous free-tier limit: {0}", err.message)
+					: err.isRateLimit
+						? localize('hermes.rateLimitError', "Hermes model engine hit a usage limit ({0}). Retry, configure an API key, or switch models.", err.message)
+						: localize('hermes.engineError', "Hermes model engine error ({0}): {1}", err.code, err.message);
 
 				this.notificationService.prompt(
 					Severity.Warning,
 					reason,
-					[{
-						label: localize('hermes.switchEngineAction', "Switch Model Engine"),
-						run: () => {
-							const current = this.configurationService.getValue<HermesModelEngine>(HermesConfiguration.ModelEngine) ?? 'primary';
-							const next: HermesModelEngine = current === 'primary' ? 'secondary' : 'primary';
-							this.configurationService.updateValue(HermesConfiguration.ModelEngine, next, ConfigurationTarget.USER);
-						}
-					}]
+					[
+						{
+							label: localize('hermes.configureKeyAction', "Configure API Key"),
+							run: () => {
+								this.configureModelApiKey().catch(() => undefined);
+							}
+						},
+						{
+							label: localize('hermes.switchEngineAction', "Switch Model Engine"),
+							run: () => {
+								const current = this.configurationService.getValue<HermesModelEngine>(HermesConfiguration.ModelEngine) ?? 'primary';
+								const next: HermesModelEngine = current === 'primary' ? 'secondary' : 'primary';
+								this.configurationService.updateValue(HermesConfiguration.ModelEngine, next, ConfigurationTarget.USER);
+							}
+						},
+					]
 				);
 			}));
 		}
@@ -616,6 +675,15 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		history: IChatAgentHistoryEntry[],
 		token: CancellationToken
 	): Promise<IChatAgentResult> {
+		if (isProviderErrorMessage(request.message)) {
+			this.emitProviderErrorRecovery(progress, {
+				isAuthRequired: /without signing in|sign in|\/login/i.test(request.message),
+				isRateLimit: /allowance|rate.?limit|refreshes/i.test(request.message),
+				message: 'That text is a provider error notice, not a development task. Use the options below to sign in, switch models, or retry your last task.',
+			});
+			return {};
+		}
+
 		// Standalone IDE Mode: when Hermes gateway isn't connected, stream directly via the built-in Hermes model bridge
 		if (this.hermesService.connectionState !== HermesConnectionState.Connected) {
 			return this.invokeStandaloneModel(request, progress, history, token);
@@ -1252,8 +1320,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					}
 					case 'error': {
 						const errMsg = String(ev.payload.message ?? 'Unknown Hermes error');
-						progress([{ kind: 'warning', content: new MarkdownString(errMsg), isError: true }]);
-						finish({}, 'failed', errMsg);
+						this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId: request.userSelectedModelId };
+						const classified = classifyClientProviderError(errMsg);
+						this.emitProviderErrorRecovery(progress, classified);
+						finish({}, 'failed', classified.message);
 						break;
 					}
 					case 'message.complete': {
@@ -1262,8 +1332,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						void Promise.allSettled(postEditTasks).then(() => {
 							if (statusStr === 'failed' || errStr) {
 								const errMsg = errStr || localize('hermes.completeFailed', "Hermes agent failed to generate a response.");
-								progress([{ kind: 'warning', content: new MarkdownString(errMsg), isError: true }]);
-								finish({}, 'failed', errMsg);
+								this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId: request.userSelectedModelId };
+								const classified = classifyClientProviderError(errMsg);
+								this.emitProviderErrorRecovery(progress, classified);
+								finish({}, 'failed', classified.message);
 								return;
 							}
 							if (text.trim().length > 0 && streamedTextLength === 0) {
@@ -1601,14 +1673,17 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				taskSummary = fallbackMsg;
 			}
 		} catch (err) {
-			const errMsg = err instanceof Error ? err.message : String(err);
+			const classified = classifyClientProviderError(err);
 			taskOutcome = linkedCts.token.isCancellationRequested ? 'cancelled' : 'failed';
-			taskSummary = errMsg;
+			taskSummary = classified.message;
+			if (!linkedCts.token.isCancellationRequested) {
+				this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId };
+			}
 			if (usePlan) {
-				this.updatePlanStepState(taskId, planSteps, 'plan-verify', 'failed', errMsg);
+				this.updatePlanStepState(taskId, planSteps, 'plan-verify', 'failed', classified.message);
 				this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, false);
 			}
-			progress([{ kind: 'warning', content: new MarkdownString(errMsg), isError: true }]);
+			this.emitProviderErrorRecovery(progress, classified);
 		} finally {
 			this.activityService.completeTask(taskId, taskOutcome, taskSummary);
 			linkedCts.dispose();
@@ -1770,6 +1845,106 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		for (const item of saved) {
 			const applyFn = buildApplyFnForStagedChange(item, root, this.fileService, this.bridgeService);
 			this.activityService.restorePendingChange(item, applyFn);
+		}
+	}
+
+	private emitProviderErrorRecovery(
+		progress: (parts: IChatProgress[]) => void,
+		classified: { isAuthRequired: boolean; isRateLimit: boolean; message: string },
+	): void {
+		const pendingCount = this.activityService.getPendingFileChanges().length;
+		const preservedNote = pendingCount > 0
+			? `\n\n> ${pendingCount} staged file change${pendingCount === 1 ? '' : 's'} remain safely preserved in the **Files with changes** panel.`
+			: '';
+		const actions: string[] = [];
+		if (classified.isAuthRequired) {
+			actions.push(`[🔑 Sign In / Configure API Key](command:${HERMES_CONFIGURE_API_KEY_COMMAND_ID})`);
+		}
+		if (this._lastFailedTask) {
+			actions.push(`[↻ Retry Task](command:${HERMES_RETRY_LAST_TASK_COMMAND_ID})`);
+		}
+		actions.push(`[⇄ Switch Model](command:${HERMES_SWITCH_MODEL_COMMAND_ID})`);
+		if (!classified.isAuthRequired) {
+			actions.push(`[🔑 Configure API Key](command:${HERMES_CONFIGURE_API_KEY_COMMAND_ID})`);
+		}
+
+		progress([{ kind: 'warning', content: new MarkdownString(classified.message), isError: true }]);
+		const md = new MarkdownString(`${actions.join('  ·  ')}${preservedNote}`);
+		md.isTrusted = {
+			enabledCommands: [
+				HERMES_CONFIGURE_API_KEY_COMMAND_ID,
+				HERMES_RETRY_LAST_TASK_COMMAND_ID,
+				HERMES_SWITCH_MODEL_COMMAND_ID,
+			],
+		};
+		progress([{ kind: 'markdownContent', content: md }]);
+	}
+
+	private async configureModelApiKey(): Promise<void> {
+		const current = this.configurationService.getValue<string>(HermesConfiguration.ModelApiKey) || '';
+		const entered = await this.quickInputService.input({
+			title: localize('hermes.apiKeyTitle', "Hermes Model Provider Sign In / API Key"),
+			prompt: localize('hermes.apiKeyPrompt', "Enter your Hermes / OpenCode / Kilo API key for authenticated access (leave empty to use anonymous free tier)"),
+			placeHolder: localize('hermes.apiKeyPlaceholder', "sk-..."),
+			value: current,
+			password: true,
+			ignoreFocusLost: true,
+		});
+		if (entered === undefined) {
+			return;
+		}
+		await this.configurationService.updateValue(HermesConfiguration.ModelApiKey, entered.trim(), ConfigurationTarget.USER);
+		await this.syncBridgeConfig();
+		await this.bridgeService?.listModels(true).catch(() => undefined);
+		this.notificationService.info(
+			entered.trim()
+				? localize('hermes.apiKeySaved', "Hermes Model API key saved. You can now retry your task with authenticated access.")
+				: localize('hermes.apiKeyCleared', "Hermes Model API key cleared.")
+		);
+	}
+
+	private async retryLastFailedTask(): Promise<void> {
+		if (!this._lastFailedTask) {
+			this.notificationService.info(localize('hermes.noFailedTask', "No failed Hermes task is available to retry."));
+			return;
+		}
+		const { message, sessionResource } = this._lastFailedTask;
+		await this.chatService.sendRequest(sessionResource, message);
+	}
+
+	private async switchHermesModel(): Promise<void> {
+		const models = (await this.bridgeService?.listModels(false).catch(() => [])) ?? [];
+		const currentEngine = this.configurationService.getValue<HermesModelEngine>(HermesConfiguration.ModelEngine) ?? 'secondary';
+		const engineLabel = currentEngine === 'secondary' ? 'Primary (Kilo / OpenRouter)' : 'Secondary (OpenCode)';
+		const picks: Array<{ label: string; description?: string; action: 'switchEngine' | 'model'; modelId?: string }> = [
+			{
+				label: localize('hermes.switchEnginePick', "$(arrow-swap) Switch Model Engine to {0}", engineLabel),
+				description: 'Swap between built-in Hermes model engines',
+				action: 'switchEngine',
+			},
+			...models.slice(0, 25).map(m => ({
+				label: m.name,
+				description: m.isFree ? 'Free' : 'Paid',
+				action: 'model' as const,
+				modelId: m.id,
+			})),
+		];
+		const picked = await this.quickInputService.pick(picks, {
+			placeHolder: localize('hermes.pickModel', "Select a Hermes model or switch model engine"),
+		});
+		if (!picked) {
+			return;
+		}
+		if (picked.action === 'switchEngine') {
+			const next: HermesModelEngine = currentEngine === 'primary' ? 'secondary' : 'primary';
+			await this.configurationService.updateValue(HermesConfiguration.ModelEngine, next, ConfigurationTarget.USER);
+			await this.syncBridgeConfig();
+			this.notificationService.info(localize('hermes.engineSwitched', "Switched Hermes model engine to {0}.", next));
+		} else if (picked.modelId) {
+			if (this.hermesService.connectionState === HermesConnectionState.Connected) {
+				await this.syncBridgeToHermes(`${HERMES_VENDOR_ID}/${picked.modelId}`, this._activeSessionId);
+			}
+			this.notificationService.info(localize('hermes.modelSelectedInfo', "Selected {0}. Click Retry Task or select it in the Chat model picker.", picked.label));
 		}
 	}
 
