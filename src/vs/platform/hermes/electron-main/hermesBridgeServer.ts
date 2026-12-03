@@ -204,8 +204,9 @@ export class HermesBridgeServer extends Disposable {
 			const result = await adapter.forwardChatCompletions(parsed, this.getApiKey(), res, this.onProviderError, { deferErrorResponse: true });
 
 			if (result && !result.ok && !res.headersSent) {
-				// On transient rate-limit (429), timeout (408), or upstream 5xx (500/502/503/504), fall back to other healthy free models
-				const shouldFallback = result.isRateLimit || result.status === 408 || result.status === 500 || result.status === 502 || result.status === 503 || result.status === 504;
+				// On transient rate-limit (429), timeout (408), or upstream 5xx (500/502/503/504), fall back to other healthy free models (built-in models only)
+				const isCustomModel = Boolean(requestedModel?.startsWith('custom/'));
+				const shouldFallback = !isCustomModel && (result.isRateLimit || result.status === 408 || result.status === 500 || result.status === 502 || result.status === 503 || result.status === 504);
 				let finalResult = result;
 				let activeModel = requestedModel ?? 'default';
 

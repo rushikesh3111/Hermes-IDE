@@ -10,8 +10,9 @@ import * as path from 'path';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { ILogService } from '../../log/common/log.js';
-import { HermesModelEngine, HermesWorkspaceSnapshot, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesCapturedWorkspaceChange, IHermesCommandResult, IHermesGatewayEventMsg, IHermesGatewayRequestCancel, IHermesGatewayServerRequest, IHermesHttpResponse, IHermesSafePathResult, IHermesSkillDeleteResult, IHermesStagedCommandFile } from '../common/hermesBridge.js';
+import { HermesModelEngine, HermesWorkspaceSnapshot, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesCapturedWorkspaceChange, IHermesCommandResult, IHermesCustomProviderConfig, IHermesCustomProviderTestResult, IHermesGatewayEventMsg, IHermesGatewayRequestCancel, IHermesGatewayServerRequest, IHermesHttpResponse, IHermesSafePathResult, IHermesSkillDeleteResult, IHermesStagedCommandFile } from '../common/hermesBridge.js';
 import { IBridgeAdapter } from './adapters/bridgeAdapter.js';
+import { CustomProviderAdapter, discoverModelsForCustomProvider, parseCustomModelId, testCustomProviderConnection } from './adapters/customProviderAdapter.js';
 import { KiloAdapter } from './adapters/kiloAdapter.js';
 import { OpenCodeAdapter } from './adapters/openCodeAdapter.js';
 import { HermesBridgeServer } from './hermesBridgeServer.js';
@@ -23,6 +24,7 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 		primary: new KiloAdapter(),
 		secondary: new OpenCodeAdapter(),
 	};
+	private readonly _customAdapters = new Map<string, CustomProviderAdapter>();
 
 	private _engine: HermesModelEngine = 'secondary';
 	private _apiKey: string | undefined;
@@ -68,6 +70,13 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 
 		this._server = this._register(new HermesBridgeServer(
 			modelId => {
+				const custom = parseCustomModelId(modelId);
+				if (custom) {
+					const adapter = this._customAdapters.get(custom.providerId);
+					if (adapter) {
+						return adapter;
+					}
+				}
 				const mapped = modelId ? this._modelToEngine.get(modelId) : undefined;
 				return this._adapters[mapped ?? this._engine];
 			},
@@ -195,6 +204,23 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 		if (shouldRefresh) {
 			await this.listModels(true);
 		}
+	}
+
+	async syncCustomProviders(providers: readonly IHermesCustomProviderConfig[]): Promise<void> {
+		this._customAdapters.clear();
+		for (const p of providers) {
+			if (p.enabled) {
+				this._customAdapters.set(p.id, new CustomProviderAdapter(p));
+			}
+		}
+	}
+
+	async testCustomProvider(config: IHermesCustomProviderConfig): Promise<IHermesCustomProviderTestResult> {
+		return testCustomProviderConnection(config);
+	}
+
+	async discoverCustomProviderModels(config: IHermesCustomProviderConfig): Promise<readonly IHermesBridgeModel[]> {
+		return discoverModelsForCustomProvider(config);
 	}
 
 	private filteredModels(): readonly IHermesBridgeModel[] {

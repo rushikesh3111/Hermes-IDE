@@ -102,6 +102,39 @@ export interface IHermesSkillDeleteResult {
 	readonly error?: string;
 }
 
+export type HermesCustomProviderType =
+	| 'openai'
+	| 'anthropic'
+	| 'gemini'
+	| 'copilot'
+	| 'openrouter'
+	| 'deepseek'
+	| 'groq'
+	| 'ollama'
+	| 'azure'
+	| 'custom';
+
+export interface IHermesCustomProviderConfig {
+	readonly id: string;
+	readonly type: HermesCustomProviderType;
+	readonly name: string;
+	readonly baseUrl: string;
+	readonly customEndpoint?: string;
+	readonly apiKey?: string;
+	readonly manualModelIds?: readonly string[];
+	readonly azureDeployment?: string;
+	readonly azureApiVersion?: string;
+	readonly enabled: boolean;
+}
+
+export interface IHermesCustomProviderTestResult {
+	readonly ok: boolean;
+	readonly status: number;
+	readonly message: string;
+	readonly models: readonly IHermesBridgeModel[];
+	readonly latencyMs: number;
+}
+
 export interface IHermesBridgeService {
 	readonly _serviceBrand: undefined;
 
@@ -117,6 +150,9 @@ export interface IHermesBridgeService {
 	getEngine(): Promise<HermesModelEngine>;
 	listModels(forceRefresh?: boolean): Promise<readonly IHermesBridgeModel[]>;
 	configure(config: IHermesBridgeConfig): Promise<void>;
+	syncCustomProviders(providers: readonly IHermesCustomProviderConfig[]): Promise<void>;
+	testCustomProvider(config: IHermesCustomProviderConfig): Promise<IHermesCustomProviderTestResult>;
+	discoverCustomProviderModels(config: IHermesCustomProviderConfig): Promise<readonly IHermesBridgeModel[]>;
 	runCommand(cwd: string, command: string): Promise<IHermesCommandResult>;
 	runCommandInStagedOverlay(cwd: string, command: string, stagedFiles: readonly IHermesStagedCommandFile[]): Promise<IHermesCommandResult>;
 	snapshotWorkspaceFiles(cwd: string): Promise<HermesWorkspaceSnapshot>;

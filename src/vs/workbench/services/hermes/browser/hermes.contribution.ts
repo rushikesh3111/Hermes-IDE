@@ -46,6 +46,8 @@ import { parseSkillFrontmatter } from './hermesEcosystemService.js';
 import './hermesPluginsView.js';
 import './hermesSkillsView.js';
 import './hermesConnectorsView.js';
+import { IHermesCustomProviderService } from './hermesCustomProviderService.js';
+import { openHermesProvidersEditor } from './hermesProvidersEditor.js';
 import { HERMES_VENDOR_ID, HermesLanguageModelProvider } from './hermesLanguageModelProvider.js';
 import { DEFAULT_HERMES_GATEWAY_URL } from './hermesServiceImpl.js';
 import {
@@ -75,6 +77,7 @@ export const HERMES_REVOKE_PERMISSIONS_COMMAND_ID = 'hermes.revokePermissions';
 export const HERMES_CONFIGURE_API_KEY_COMMAND_ID = 'hermes.configureApiKey';
 export const HERMES_RETRY_LAST_TASK_COMMAND_ID = 'hermes.retryLastTask';
 export const HERMES_SWITCH_MODEL_COMMAND_ID = 'hermes.switchModel';
+export const HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID = 'hermes.connectLlmProvider';
 export const HERMES_AGENT_ID = 'hermes.agent';
 
 const configurationRegistry = Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration);
@@ -390,6 +393,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	static readonly ID = 'workbench.contrib.hermes';
 
 	private readonly _statusBarEntry: IStatusbarEntryAccessor;
+	private readonly _llmProviderStatusBarEntry: IStatusbarEntryAccessor;
 	private readonly bridgeService: IHermesBridgeService | undefined;
 	private readonly permissionManager: HermesPermissionManager;
 	private _activeSessionId: string | undefined;
@@ -412,7 +416,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		@IModelService modelService: IModelService,
 		@ILanguageService languageService: ILanguageService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
-		@IInstantiationService instantiationService: IInstantiationService,
+		@IEditorService private readonly editorService: IEditorService,
+		@IHermesCustomProviderService private readonly customProviderService: IHermesCustomProviderService,
+		@IInstantiationService private readonly instantiationService: IInstantiationService,
 	) {
 		super();
 
@@ -482,6 +488,20 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			}
 		}));
 
+		this._register(registerAction2(class ConnectHermesLlmProviderAction extends Action2 {
+			constructor() {
+				super({
+					id: HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID,
+					title: localize2('hermes.connectLlmProvider', "Hermes: Connect LLM Provider..."),
+					f1: true,
+				});
+			}
+
+			override async run(): Promise<void> {
+				await openHermesProvidersEditor(contrib.editorService, contrib.instantiationService);
+			}
+		}));
+
 		try {
 			this.bridgeService = instantiationService.invokeFunction(accessor => accessor.get(IHermesBridgeService));
 		} catch {
@@ -494,6 +514,16 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			StatusbarAlignment.RIGHT,
 			100
 		));
+
+		this._llmProviderStatusBarEntry = this._register(statusbarService.addEntry(
+			this.buildLlmProviderStatusBarEntry(),
+			'status.hermes.llmProvider',
+			StatusbarAlignment.RIGHT,
+			101
+		));
+		this._register(this.customProviderService.onDidChangeProviders(() => {
+			this._llmProviderStatusBarEntry.update(this.buildLlmProviderStatusBarEntry());
+		}));
 
 		this._register(this.hermesService.onDidChangeConnectionState(state => {
 			if (state !== HermesConnectionState.Connected) {
@@ -588,8 +618,29 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			return;
 		}
 		const bridgeUrl = await this.bridgeService.getBridgeUrl();
-		const cleanModel = modelId?.startsWith(`${HERMES_VENDOR_ID}/`) ? modelId.slice(HERMES_VENDOR_ID.length + 1) : modelId;
+		const cleanModel = modelId && this.customProviderService.isCustomModelIdentifier(modelId)
+			? this.customProviderService.toBridgeModelId(modelId)
+			: (modelId?.startsWith(`${HERMES_VENDOR_ID}/`) ? modelId.slice(HERMES_VENDOR_ID.length + 1) : modelId);
 		await this.hermesService.configureModelBridge(bridgeUrl, cleanModel, sessionId);
+	}
+
+	private buildLlmProviderStatusBarEntry(): IStatusbarEntry {
+		const providers = this.customProviderService.getProviders();
+		const connected = providers.filter(p => p.enabled && p.connected);
+		const hasError = providers.some(p => p.enabled && p.status === 'error');
+		return {
+			name: localize('hermes.llmProviderStatusName', "Connect LLM Provider"),
+			text: connected.length > 0
+				? `$(${hasError ? 'warning' : 'plug'}) LLM: ${connected.length}`
+				: `$(plug) Connect LLM Provider`,
+			ariaLabel: connected.length > 0
+				? localize('hermes.llmProvidersAria', "{0} custom LLM provider(s) connected", connected.length)
+				: localize('hermes.connectLlmProviderAria', "Connect LLM Provider"),
+			tooltip: connected.length > 0
+				? localize('hermes.llmProvidersTooltip', "{0} custom LLM provider(s) connected. Click to manage providers.", connected.length)
+				: localize('hermes.connectLlmProviderTooltip', "Connect OpenAI, Anthropic, Gemini, Copilot, OpenRouter, DeepSeek, Groq, Ollama, Azure, or custom providers"),
+			command: HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID,
+		};
 	}
 
 	private buildAgentMetadata(state: HermesConnectionState) {
@@ -1391,8 +1442,22 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	): Promise<IChatAgentResult> {
 		let modelId = request.userSelectedModelId;
 		if (!modelId) {
-			const available = await this.languageModelsService.selectLanguageModels({ vendor: HERMES_VENDOR_ID });
-			modelId = available[0];
+			const preferred = this.customProviderService.getPreferredDefaultModel();
+			if (preferred) {
+				modelId = preferred;
+			} else {
+				const available = await this.languageModelsService.selectLanguageModels({ vendor: HERMES_VENDOR_ID });
+				modelId = available[0];
+			}
+		}
+
+		const customCaps = this.customProviderService.getCapabilitiesForIdentifier(modelId);
+		if (customCaps && !customCaps.supportsTools) {
+			progress([{
+				kind: 'warning',
+				content: new MarkdownString(localize('hermes.customNoTools', "Note: The selected model from {0} does not advertise native tool calling. Hermes will use inline tool fallback where supported.", customCaps.providerName)),
+				isError: false,
+			}]);
 		}
 
 		if (!modelId) {
@@ -1864,6 +1929,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			actions.push(`[↻ Retry Task](command:${HERMES_RETRY_LAST_TASK_COMMAND_ID})`);
 		}
 		actions.push(`[⇄ Switch Model](command:${HERMES_SWITCH_MODEL_COMMAND_ID})`);
+		actions.push(`[$(plug) Configure Provider](command:${HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID})`);
 		if (!classified.isAuthRequired) {
 			actions.push(`[🔑 Configure API Key](command:${HERMES_CONFIGURE_API_KEY_COMMAND_ID})`);
 		}
@@ -1875,6 +1941,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				HERMES_CONFIGURE_API_KEY_COMMAND_ID,
 				HERMES_RETRY_LAST_TASK_COMMAND_ID,
 				HERMES_SWITCH_MODEL_COMMAND_ID,
+				HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID,
 			],
 		};
 		progress([{ kind: 'markdownContent', content: md }]);
