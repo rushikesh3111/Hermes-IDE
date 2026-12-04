@@ -140,22 +140,8 @@
 /* The watermark of an empty editor group, also in the slot of a dragged card of a part grid. */
 .monaco-workbench .part.editor > .content .editor-group-container > .editor-group-watermark-wrapper .editor-group-watermark .letterpress,
 .monaco-workbench .part-grid-slot-watermark {
-	background-image: url('./letterpress-light.svg');
-}
-
-.monaco-workbench.vs-dark .part.editor > .content .editor-group-container .editor-group-watermark .letterpress,
-.monaco-workbench.vs-dark .part-grid-slot-watermark {
-	background-image: url('./letterpress-dark.svg');
-}
-
-.monaco-workbench.hc-light .part.editor > .content .editor-group-container .editor-group-watermark .letterpress,
-.monaco-workbench.hc-light .part-grid-slot-watermark {
-	background-image: url('./letterpress-hcLight.svg');
-}
-
-.monaco-workbench.hc-black .part.editor > .content .editor-group-container .editor-group-watermark .letterpress,
-.monaco-workbench.hc-black .part-grid-slot-watermark {
-	background-image: url('./letterpress-hcDark.svg');
+	background-image: url('./hermes-watermark.png');
+	opacity: 0.14;
 }
 
 .monaco-workbench .part.editor > .content .editor-group-container > .editor-group-watermark-wrapper .editor-group-watermark .shortcuts {

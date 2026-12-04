@@ -6,6 +6,7 @@
 import * as dom from '../../../../base/browser/dom.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
+import { FileAccess } from '../../../../base/common/network.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -163,8 +164,12 @@ export class HermesProvidersEditor extends EditorPane {
 		titleRow.style.fontSize = '18px';
 		titleRow.style.fontWeight = '600';
 
-		const plugIcon = dom.append(titleRow, dom.$('span'));
-		plugIcon.classList.add(...ThemeIcon.asClassNameArray(Codicon.plug));
+		const logoImg = dom.append(titleRow, dom.$('img')) as HTMLImageElement;
+		logoImg.src = FileAccess.asBrowserUri('vs/workbench/browser/media/hermes-icon.png').toString(true);
+		logoImg.alt = 'Hermes IDE';
+		logoImg.style.width = '22px';
+		logoImg.style.height = '22px';
+		logoImg.style.objectFit = 'contain';
 		const titleTxt = dom.append(titleRow, dom.$('span'));
 		titleTxt.textContent = localize('hermes.connectLlmTitle', "Connect LLM Provider");
 

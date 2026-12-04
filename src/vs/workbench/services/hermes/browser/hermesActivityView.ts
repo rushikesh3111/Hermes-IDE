@@ -5,6 +5,7 @@
 
 import * as dom from '../../../../base/browser/dom.js';
 import { Codicon } from '../../../../base/common/codicons.js';
+import { FileAccess } from '../../../../base/common/network.js';
 import { joinPath } from '../../../../base/common/resources.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -82,6 +83,13 @@ export class HermesActivityViewPane extends ViewPane {
 		leftHeader.style.display = 'flex';
 		leftHeader.style.alignItems = 'center';
 		leftHeader.style.gap = '8px';
+
+		const logoImg = dom.append(leftHeader, dom.$('img')) as HTMLImageElement;
+		logoImg.src = FileAccess.asBrowserUri('vs/workbench/browser/media/hermes-icon.png').toString(true);
+		logoImg.alt = 'Hermes IDE';
+		logoImg.style.width = '18px';
+		logoImg.style.height = '18px';
+		logoImg.style.objectFit = 'contain';
 
 		const titleEl = dom.append(leftHeader, dom.$('span'));
 		titleEl.textContent = localize('hermesActivityHeader', "Hermes Agent Review & Live Activity");

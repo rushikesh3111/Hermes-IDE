@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="resources/branding/github/readme-banner.png" alt="Hermes IDE" width="100%" />
+</p>
+
 # Hermes-IDE
 
 [![Release](https://img.shields.io/github/v/release/rushikesh3111/Hermes-IDE?label=Release&color=blue)](https://github.com/rushikesh3111/Hermes-IDE/releases)

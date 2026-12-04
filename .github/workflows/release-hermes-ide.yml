@@ -66,6 +66,10 @@ jobs:
           chmod 4755 "$STAGE/usr/share/hermes-ide/chrome-sandbox"
           ln -sf /usr/share/hermes-ide/bin/hermes-ide "$STAGE/usr/bin/hermes-ide"
           cp resources/linux/code.png "$STAGE/usr/share/pixmaps/hermes-ide.png"
+          for sz in 16 24 32 48 64 128 256 512 1024; do
+            mkdir -p "$STAGE/usr/share/icons/hicolor/${sz}x${sz}/apps"
+            cp "resources/branding/icons/png/hermes-${sz}.png" "$STAGE/usr/share/icons/hicolor/${sz}x${sz}/apps/hermes-ide.png"
+          done
           sed -e 's/@@NAME_LONG@@/Hermes IDE/g' \
               -e 's|@@EXEC@@|/usr/share/hermes-ide/hermes-ide|g' \
               -e 's/@@ICON@@/hermes-ide/g' \

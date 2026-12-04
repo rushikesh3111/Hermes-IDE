@@ -4,15 +4,15 @@
 	<metadata_license>@@LICENSE@@</metadata_license>
 	<project_license>@@LICENSE@@</project_license>
 	<name>@@NAME_LONG@@</name>
-	<url type="homepage">https://code.visualstudio.com</url>
-	<summary>Visual Studio Code. Code editing. Redefined.</summary>
+	<url type="homepage">https://github.com/rushikesh3111/Hermes-IDE</url>
+	<summary>Hermes IDE. AI-Native Code Editor.</summary>
 	<description>
-		<p>Visual Studio Code is a new choice of tool that combines the simplicity of a code editor with what developers need for the core edit-build-debug cycle. See https://code.visualstudio.com/docs/setup/linux for installation instructions and FAQ.</p>
+		<p>Hermes IDE is an AI-native desktop code editor powered by Hermes Agent and an integrated multi-engine OpenAI-compatible model bridge. See https://github.com/rushikesh3111/Hermes-IDE for documentation and releases.</p>
 	</description>
 	<screenshots>
 		<screenshot type="default">
-			<image>https://code.visualstudio.com/home/home-screenshot-linux-lg.png</image>
-			<caption>Editing TypeScript and searching for extensions</caption>
+			<image>https://raw.githubusercontent.com/rushikesh3111/Hermes-IDE/main/resources/branding/github/social-preview.png</image>
+			<caption>Hermes IDE AI-Native Code Editor</caption>
 		</screenshot>
 	</screenshots>
 </component>

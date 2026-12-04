@@ -22,7 +22,7 @@ import { DisposableStore, MutableDisposable, toDisposable } from '../../../../ba
 import { ILink, LinkedText } from '../../../../base/common/linkedText.js';
 import { autorun, derived, observableFromEvent, observableValue } from '../../../../base/common/observable.js';
 import { parse } from '../../../../base/common/marshalling.js';
-import { Schemas, matchesScheme } from '../../../../base/common/network.js';
+import { FileAccess, Schemas, matchesScheme } from '../../../../base/common/network.js';
 import { OS } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { assertReturnsDefined } from '../../../../base/common/types.js';
@@ -948,9 +948,11 @@ export class GettingStartedPage extends EditorPane {
 			onShowOnStartupChanged();
 		}));
 
+		const welcomeLogoUrl = FileAccess.asBrowserUri('vs/workbench/contrib/welcomeGettingStarted/browser/media/hermes-welcome-logo.png').toString(true);
 		const header = $('.header', {},
+			$('img.hermes-welcome-logo', { src: welcomeLogoUrl, alt: this.productService.nameLong }),
 			$('h1.product-name.caption', {}, this.productService.nameLong),
-			$('p.subtitle.description', {}, localize({ key: 'gettingStarted.editingEvolved', comment: ['Shown as subtitle on the Welcome page.'] }, "Editing evolved"))
+			$('p.subtitle.description', {}, localize({ key: 'gettingStarted.editingEvolved', comment: ['Shown as subtitle on the Welcome page.'] }, "AI-Native Code Editor powered by Hermes Agent"))
 		);
 
 		const leftColumn = $('.categories-column.categories-column-left', {},);

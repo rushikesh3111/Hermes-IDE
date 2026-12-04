@@ -196,6 +196,16 @@
 	align-self: end;
 }
 
+.monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories > .gettingStartedCategoriesContainer > .header > .hermes-welcome-logo {
+	display: block;
+	max-width: 220px;
+	max-height: 88px;
+	width: auto;
+	height: auto;
+	object-fit: contain;
+	margin-bottom: 10px;
+}
+
 .monaco-workbench .part.editor > .content .gettingStartedContainer .gettingStartedSlideCategories > .gettingStartedCategoriesContainer > .footer {
 	grid-area: footer;
 	justify-self: center;
