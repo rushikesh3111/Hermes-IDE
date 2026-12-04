@@ -7,7 +7,7 @@ import './media/gettingStarted.css';
 import { localize } from '../../../../nls.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { URI } from '../../../../base/common/uri.js';
-import { Schemas } from '../../../../base/common/network.js';
+import { FileAccess, Schemas } from '../../../../base/common/network.js';
 import { IUntypedEditorInput } from '../../../common/editor.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 
@@ -79,6 +79,10 @@ export class GettingStartedInput extends EditorInput {
 
 	override getName() {
 		return this.walkthroughPageTitle ? localize('walkthroughPageTitle', 'Walkthrough: {0}', this.walkthroughPageTitle) : localize('getStarted', "Welcome");
+	}
+
+	override getIcon(): URI {
+		return FileAccess.asBrowserUri('vs/workbench/browser/media/hermes-icon.png');
 	}
 
 	get selectedCategory() {

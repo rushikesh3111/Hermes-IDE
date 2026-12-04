@@ -42,6 +42,7 @@ import { IViewsService } from '../../views/common/viewsService.js';
 import { HermesConfiguration, HermesConnectionState, HermesExecutionMode, IHermesService } from '../common/hermesService.js';
 import { HermesActivityStepKind, IHermesActivityService, IHermesPendingChange, IHermesPlanStep } from './hermesActivityService.js';
 import { HERMES_ACTIVITY_VIEW_ID } from './hermesActivityView.js';
+import { getHermesIconFileUri } from './hermesBranding.js';
 import { parseSkillFrontmatter } from './hermesEcosystemService.js';
 import './hermesPluginsView.js';
 import './hermesSkillsView.js';
@@ -651,10 +652,12 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				: localize('hermes.welcomeDisconnected', "Ready to chat with Hermes free models, or [Connect to Hermes](command:{0}) for full autonomous agent mode.", HERMES_CONNECT_COMMAND_ID)
 		);
 		welcomeMessage.isTrusted = { enabledCommands: [HERMES_CONNECT_COMMAND_ID] };
+		const hermesIconUri = getHermesIconFileUri();
 		return {
-			themeIcon: Codicon.sparkle,
+			icon: hermesIconUri,
+			iconDark: hermesIconUri,
 			sampleRequest: localize('hermes.sampleRequest', "Inspect this project and suggest improvements"),
-			isSticky: true,
+			isSticky: false,
 			additionalWelcomeMessage: welcomeMessage,
 		};
 	}

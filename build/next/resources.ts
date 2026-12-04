@@ -24,7 +24,10 @@ const commonResourcePatterns = [
 
 	// Images referenced from CSS or loaded dynamically
 	'vs/workbench/browser/media/code-icon.svg',
+	'vs/workbench/browser/media/hermes-icon.png',
 	'vs/workbench/browser/parts/editor/media/letterpress*.svg',
+	'vs/workbench/browser/parts/editor/media/hermes-watermark.png',
+	'vs/workbench/contrib/welcomeGettingStarted/browser/media/hermes-welcome-logo.png',
 	'vs/workbench/contrib/chat/browser/widget/media/chatPet/**/*.{gif,png}',
 	'vs/sessions/contrib/chat/browser/media/*.svg',
 	'vs/sessions/services/chatBackground/browser/media/*.webp',
@@ -168,7 +171,10 @@ const mobileResourcePatterns = [
 	'vs/editor/common/languages/highlights/*.scm',
 	'vs/editor/common/languages/injections/*.scm',
 	'vs/workbench/browser/media/code-icon.svg',
+	'vs/workbench/browser/media/hermes-icon.png',
 	'vs/workbench/browser/parts/editor/media/letterpress*.svg',
+	'vs/workbench/browser/parts/editor/media/hermes-watermark.png',
+	'vs/workbench/contrib/welcomeGettingStarted/browser/media/hermes-welcome-logo.png',
 	'vs/workbench/contrib/chat/browser/widget/media/chatPet/**/*.{gif,png}',
 	'vs/sessions/contrib/chat/browser/media/*.svg',
 	'vs/sessions/contrib/welcome/browser/media/themePreviews/*.svg',

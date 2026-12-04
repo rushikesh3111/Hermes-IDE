@@ -12,6 +12,7 @@ import { renderIcon } from '../../../../../base/browser/ui/iconLabel/iconLabels.
 import { Event } from '../../../../../base/common/event.js';
 import { StringSHA1 } from '../../../../../base/common/hash.js';
 import { IMarkdownString } from '../../../../../base/common/htmlContent.js';
+import { FileAccess } from '../../../../../base/common/network.js';
 import { Disposable, DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { IObservable, ISettableObservable, observableValue } from '../../../../../base/common/observable.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
@@ -161,18 +162,29 @@ export class ChatViewWelcomePart extends Disposable {
 					const iconElement = renderIcon(content.icon);
 					icon.appendChild(iconElement);
 				} else if (URI.isUri(content.icon)) {
-					const cssUrl = asCSSUrl(content.icon);
-					const hash = new StringSHA1();
-					hash.update(cssUrl);
-					const iconId = `chat-welcome-icon-${hash.digest()}`;
-					const iconClass = `.chat-welcome-view-icon.${iconId}`;
+					if (/\.(png|jpe?g|webp)$/i.test(content.icon.path)) {
+						const img = dom.$<HTMLImageElement>('img.chat-welcome-view-raster-icon', {
+							src: FileAccess.uriToBrowserUri(content.icon).toString(true),
+							alt: content.title,
+						});
+						img.style.width = '100%';
+						img.style.height = '100%';
+						img.style.objectFit = 'contain';
+						icon.appendChild(img);
+					} else {
+						const cssUrl = asCSSUrl(content.icon);
+						const hash = new StringSHA1();
+						hash.update(cssUrl);
+						const iconId = `chat-welcome-icon-${hash.digest()}`;
+						const iconClass = `.chat-welcome-view-icon.${iconId}`;
 
-					createCSSRule(iconClass, `
-					mask: ${cssUrl} no-repeat 50% 50%;
-					-webkit-mask: ${cssUrl} no-repeat 50% 50%;
-					background-color: var(--vscode-icon-foreground);
-				`);
-					icon.classList.add(iconId, 'custom-icon');
+						createCSSRule(iconClass, `
+						mask: ${cssUrl} no-repeat 50% 50%;
+						-webkit-mask: ${cssUrl} no-repeat 50% 50%;
+						background-color: var(--vscode-icon-foreground);
+					`);
+						icon.classList.add(iconId, 'custom-icon');
+					}
 				}
 			}
 			const title = dom.append(this.element, $('.chat-welcome-view-title'));

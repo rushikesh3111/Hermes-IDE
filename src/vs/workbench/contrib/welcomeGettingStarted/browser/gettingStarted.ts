@@ -22,7 +22,8 @@ import { DisposableStore, MutableDisposable, toDisposable } from '../../../../ba
 import { ILink, LinkedText } from '../../../../base/common/linkedText.js';
 import { autorun, derived, observableFromEvent, observableValue } from '../../../../base/common/observable.js';
 import { parse } from '../../../../base/common/marshalling.js';
-import { FileAccess, Schemas, matchesScheme } from '../../../../base/common/network.js';
+import { Schemas, matchesScheme } from '../../../../base/common/network.js';
+import { getHermesWelcomeLogoBrowserUri } from '../../../services/hermes/browser/hermesBranding.js';
 import { OS } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { assertReturnsDefined } from '../../../../base/common/types.js';
@@ -948,7 +949,7 @@ export class GettingStartedPage extends EditorPane {
 			onShowOnStartupChanged();
 		}));
 
-		const welcomeLogoUrl = FileAccess.asBrowserUri('vs/workbench/contrib/welcomeGettingStarted/browser/media/hermes-welcome-logo.png').toString(true);
+		const welcomeLogoUrl = getHermesWelcomeLogoBrowserUri().toString(true);
 		const header = $('.header', {},
 			$('img.hermes-welcome-logo', { src: welcomeLogoUrl, alt: this.productService.nameLong }),
 			$('h1.product-name.caption', {}, this.productService.nameLong),

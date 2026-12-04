@@ -6,7 +6,7 @@
 import * as dom from '../../../../base/browser/dom.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
-import { FileAccess } from '../../../../base/common/network.js';
+import { getHermesIconBrowserUri } from './hermesBranding.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -165,7 +165,7 @@ export class HermesProvidersEditor extends EditorPane {
 		titleRow.style.fontWeight = '600';
 
 		const logoImg = dom.append(titleRow, dom.$('img')) as HTMLImageElement;
-		logoImg.src = FileAccess.asBrowserUri('vs/workbench/browser/media/hermes-icon.png').toString(true);
+		logoImg.src = getHermesIconBrowserUri().toString(true);
 		logoImg.alt = 'Hermes IDE';
 		logoImg.style.width = '22px';
 		logoImg.style.height = '22px';

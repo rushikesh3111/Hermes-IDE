@@ -288,10 +288,10 @@
 	border: none;
 	background: transparent;
 	box-shadow: none;
-	background-image: url('../../../../browser/media/code-icon.svg');
+	background-image: url('../../../../browser/parts/editor/media/hermes-watermark.png');
 	background-repeat: no-repeat;
 	background-position: center center;
-	background-size: 148px;
+	background-size: contain;
 }
 
 .onboarding-a-signin-content {
