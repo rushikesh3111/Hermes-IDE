@@ -10,7 +10,10 @@ import { getHermesIconBrowserUri } from './hermesBranding.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
+import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
@@ -20,6 +23,7 @@ import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { EditorExtensions, IEditorOpenContext } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
+import { IEditorGroup } from '../../editor/common/editorGroupsService.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { HermesCustomProviderType } from '../../../../platform/hermes/common/hermesBridge.js';
 import {
@@ -52,6 +56,10 @@ export class HermesProvidersEditor extends EditorPane {
 
 	private _root: HTMLElement | undefined;
 	private readonly _renderStore = this._register(new DisposableStore());
+	private _presetGrid: HTMLElement | undefined;
+	private readonly _presetGridStore = this._register(new DisposableStore());
+	private _providersSection: HTMLElement | undefined;
+	private readonly _providersStore = this._register(new DisposableStore());
 
 	private _selectedType: HermesCustomProviderType = 'openai';
 	private _editingId: string | undefined;
@@ -67,14 +75,29 @@ export class HermesProvidersEditor extends EditorPane {
 	private _busy = false;
 
 	constructor(
-		group: any,
+		group: IEditorGroup,
 		@ITelemetryService telemetryService: ITelemetryService,
 		@IThemeService themeService: IThemeService,
 		@IStorageService storageService: IStorageService,
 		@IHermesCustomProviderService private readonly customProviderService: IHermesCustomProviderService,
+		@IDialogService private readonly dialogService: IDialogService,
+		@INotificationService private readonly notificationService: INotificationService,
 	) {
 		super(HermesProvidersEditor.ID, group, telemetryService, themeService, storageService);
-		this._register(this.customProviderService.onDidChangeProviders(() => this.renderContent()));
+		this._register(this.customProviderService.onDidChangeProviders(() => this.onDidChangeProviders()));
+	}
+
+	/**
+	 * Re-renders only the parts that show providers, so that the form keeps focus and input.
+	 */
+	private onDidChangeProviders(): void {
+		if (this._editingId && !this.customProviderService.getProviders().some(p => p.id === this._editingId)) {
+			// The provider being edited was removed: close the edit form so saving cannot recreate it
+			this.selectPreset(this._selectedType);
+			return;
+		}
+		this.renderPresetGrid();
+		this.renderProviders();
 	}
 
 	protected createEditor(parent: HTMLElement): void {
@@ -87,7 +110,7 @@ export class HermesProvidersEditor extends EditorPane {
 		this.renderContent();
 	}
 
-	override async setInput(input: HermesProvidersEditorInput, options: any, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
+	override async setInput(input: HermesProvidersEditorInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
 		await super.setInput(input, options, context, token);
 		this.renderContent();
 	}
@@ -179,10 +202,29 @@ export class HermesProvidersEditor extends EditorPane {
 		sub.style.marginTop = '4px';
 
 		// Provider Grid
-		const grid = dom.append(container, dom.$('div'));
-		grid.style.display = 'grid';
-		grid.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
-		grid.style.gap = '8px';
+		this._presetGrid = dom.append(container, dom.$('div'));
+		this._presetGrid.style.display = 'grid';
+		this._presetGrid.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+		this._presetGrid.style.gap = '8px';
+		this.renderPresetGrid();
+
+		this.renderForm(container);
+
+		// Connected Providers Management Section
+		this._providersSection = dom.append(container, dom.$('div'));
+		this._providersSection.style.display = 'flex';
+		this._providersSection.style.flexDirection = 'column';
+		this._providersSection.style.gap = '18px';
+		this.renderProviders();
+	}
+
+	private renderPresetGrid(): void {
+		const grid = this._presetGrid;
+		if (!grid) {
+			return;
+		}
+		this._presetGridStore.clear();
+		dom.clearNode(grid);
 
 		for (const preset of HERMES_CUSTOM_PROVIDER_PRESETS) {
 			const card = dom.append(grid, dom.$('button')) as HTMLButtonElement;
@@ -221,11 +263,13 @@ export class HermesProvidersEditor extends EditorPane {
 				badge.style.color = 'var(--vscode-gitDecoration-addedResourceForeground, #73c991)';
 			}
 
-			this._renderStore.add(dom.addDisposableListener(card, dom.EventType.CLICK, () => {
+			this._presetGridStore.add(dom.addDisposableListener(card, dom.EventType.CLICK, () => {
 				this.selectPreset(preset.type);
 			}));
 		}
+	}
 
+	private renderForm(container: HTMLElement): void {
 		// Configuration Form
 		const preset = HERMES_CUSTOM_PROVIDER_PRESETS.find(p => p.type === this._selectedType)!;
 		const formCard = dom.append(container, dom.$('div'));
@@ -335,6 +379,8 @@ export class HermesProvidersEditor extends EditorPane {
 			try {
 				const res = await this.customProviderService.testProvider(this.buildInputPayload());
 				this._statusMessage = { ok: res.ok, text: `${res.message} (${res.latencyMs}ms)` };
+			} catch (err) {
+				this._statusMessage = { ok: false, text: err instanceof Error ? err.message : String(err) };
 			} finally {
 				this._busy = false;
 				this.renderContent();
@@ -372,8 +418,16 @@ export class HermesProvidersEditor extends EditorPane {
 				this.renderContent();
 			}
 		}));
+	}
 
-		// Connected Providers Management Section
+	private renderProviders(): void {
+		const container = this._providersSection;
+		if (!container) {
+			return;
+		}
+		this._providersStore.clear();
+		dom.clearNode(container);
+
 		const providers = this.customProviderService.getProviders();
 		const mgmtHeader = dom.append(container, dom.$('div'));
 		mgmtHeader.textContent = localize('hermes.configuredProvidersHdr', "Configured Custom Providers ({0})", providers.length);
@@ -436,37 +490,53 @@ export class HermesProvidersEditor extends EditorPane {
 		actions.style.display = 'flex';
 		actions.style.gap = '6px';
 
-		const refreshBtn = this.makeBtn(actions, localize('hermes.refreshModelsBtn', "Refresh Models"), 'secondary');
-		this._renderStore.add(dom.addDisposableListener(refreshBtn, dom.EventType.CLICK, async () => {
-			try {
-				await this.customProviderService.refreshProviderModels(p.id);
-			} catch (err) {
-				this._statusMessage = { ok: false, text: err instanceof Error ? err.message : String(err) };
-				this.renderContent();
-			}
-		}));
+		// Refreshing does not reconnect: a disconnected provider is reconnected through Edit
+		if (p.connected) {
+			const refreshBtn = this.makeBtn(actions, localize('hermes.refreshModelsBtn', "Refresh Models"), 'secondary');
+			this._providersStore.add(dom.addDisposableListener(refreshBtn, dom.EventType.CLICK, async () => {
+				try {
+					await this.customProviderService.refreshProviderModels(p.id);
+				} catch (err) {
+					this._statusMessage = { ok: false, text: err instanceof Error ? err.message : String(err) };
+					this.renderContent();
+				}
+			}));
+		}
 
 		const editBtn = this.makeBtn(actions, localize('hermes.editBtn', "Edit"), 'secondary');
-		this._renderStore.add(dom.addDisposableListener(editBtn, dom.EventType.CLICK, () => {
+		this._providersStore.add(dom.addDisposableListener(editBtn, dom.EventType.CLICK, () => {
 			this.startEdit(p);
 		}));
 
 		const toggleBtn = this.makeBtn(actions, p.enabled ? localize('hermes.disableBtn', "Disable") : localize('hermes.enableBtn', "Enable"), 'secondary');
-		this._renderStore.add(dom.addDisposableListener(toggleBtn, dom.EventType.CLICK, () => {
+		this._providersStore.add(dom.addDisposableListener(toggleBtn, dom.EventType.CLICK, () => {
 			this.customProviderService.setProviderEnabled(p.id, !p.enabled).catch(() => undefined);
 		}));
 
 		if (p.connected) {
 			const discBtn = this.makeBtn(actions, localize('hermes.disconnectBtn', "Disconnect"), 'secondary');
-			this._renderStore.add(dom.addDisposableListener(discBtn, dom.EventType.CLICK, () => {
+			this._providersStore.add(dom.addDisposableListener(discBtn, dom.EventType.CLICK, () => {
 				this.customProviderService.disconnectProvider(p.id).catch(() => undefined);
 			}));
 		}
 
 		const remBtn = this.makeBtn(actions, localize('hermes.removeBtn', "Remove"), 'secondary');
 		remBtn.style.color = 'var(--vscode-errorForeground, #f14c4c)';
-		this._renderStore.add(dom.addDisposableListener(remBtn, dom.EventType.CLICK, () => {
-			this.customProviderService.removeProvider(p.id).catch(() => undefined);
+		this._providersStore.add(dom.addDisposableListener(remBtn, dom.EventType.CLICK, async () => {
+			const { confirmed } = await this.dialogService.confirm({
+				type: 'warning',
+				message: localize('hermes.removeProviderConfirm', "Are you sure you want to remove the provider '{0}'?", p.name),
+				detail: localize('hermes.removeProviderConfirmDetail', "Its saved API key will be deleted and its models will be removed from the Chat model picker."),
+				primaryButton: localize({ key: 'hermes.removeProviderConfirmButton', comment: ['&& denotes a mnemonic'] }, "&&Remove"),
+			});
+			if (!confirmed) {
+				return;
+			}
+			try {
+				await this.customProviderService.removeProvider(p.id);
+			} catch (err) {
+				this.notificationService.error(localize('hermes.removeProviderFailed', "Failed to remove provider '{0}': {1}", p.name, err instanceof Error ? err.message : String(err)));
+			}
 		}));
 
 		if (p.lastError) {
@@ -499,7 +569,7 @@ export class HermesProvidersEditor extends EditorPane {
 					: '1px solid var(--vscode-widget-border, rgba(128,128,128,0.28))';
 				chip.style.background = isDef ? 'rgba(56,139,253,0.18)' : 'transparent';
 				chip.style.color = 'inherit';
-				this._renderStore.add(dom.addDisposableListener(chip, dom.EventType.CLICK, () => {
+				this._providersStore.add(dom.addDisposableListener(chip, dom.EventType.CLICK, () => {
 					this.customProviderService.setPreferredDefaultModel(isDef ? undefined : fullId);
 				}));
 			}

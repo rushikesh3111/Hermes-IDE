@@ -3,6 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { CancellationError, isCancellationError } from '../../../../base/common/errors.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -10,10 +12,24 @@ import { InstantiationType, registerSingleton } from '../../../../platform/insta
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IHermesBridgeService, IHermesGatewayRequestCancel, IHermesGatewayServerRequest } from '../../../../platform/hermes/common/hermesBridge.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
+import { ISecretStorageService } from '../../../../platform/secrets/common/secrets.js';
 import { HermesConfiguration, HermesConnectionState, IHermesGatewayEvent, IHermesService } from '../common/hermesService.js';
-import { HermesGatewayClient } from './hermesGatewayClient.js';
+import { HermesGatewayClient, redactGatewayUrl } from './hermesGatewayClient.js';
+import { HermesSecretKey, readHermesSecret } from './hermesSecrets.js';
 
 export const DEFAULT_HERMES_GATEWAY_URL = 'ws://127.0.0.1:9119/api/ws';
+
+/** Gateway HTTP reads fail after this long. */
+const GATEWAY_HTTP_READ_TIMEOUT_MS = 60_000;
+/** Gateway HTTP writes fail after this long; some, such as installing a plugin or connector, take minutes. */
+const GATEWAY_HTTP_WRITE_TIMEOUT_MS = 5 * 60_000;
+/** Settings that change together (URL and token) cause a single reconnect. */
+const SETTINGS_RECONNECT_DELAY_MS = 300;
+
+function defaultGatewayHttpTimeout(method: string): number {
+	const upper = method.toUpperCase();
+	return upper === 'GET' || upper === 'HEAD' ? GATEWAY_HTTP_READ_TIMEOUT_MS : GATEWAY_HTTP_WRITE_TIMEOUT_MS;
+}
 
 export class HermesService extends Disposable implements IHermesService {
 	readonly _serviceBrand: undefined;
@@ -23,6 +39,14 @@ export class HermesService extends Disposable implements IHermesService {
 	private _connectionState: HermesConnectionState = HermesConnectionState.Disconnected;
 	private _gatewayUrl: string;
 	private _lastError: string | undefined;
+
+	/** Increases with every connect and disconnect: only the newest connect attempt may change the connection state. */
+	private _connectGeneration = 0;
+	/** The newest connect attempt; replaced attempts report its outcome. */
+	private _currentConnect: Promise<void> | undefined;
+	/** The connect attempt that last opened (or started to open) the gateway connection, 0 when none. */
+	private _transportGeneration = 0;
+	private readonly _settingsReconnect = this._register(new RunOnceScheduler(() => this.reconnectFromSettings(), SETTINGS_RECONNECT_DELAY_MS));
 
 	private readonly _onDidChangeConnectionState = this._register(new Emitter<HermesConnectionState>());
 	readonly onDidChangeConnectionState: Event<HermesConnectionState> = this._onDidChangeConnectionState.event;
@@ -52,6 +76,7 @@ export class HermesService extends Disposable implements IHermesService {
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@ILogService private readonly logService: ILogService,
 		@IInstantiationService instantiationService: IInstantiationService,
+		@ISecretStorageService private readonly secretStorageService: ISecretStorageService,
 	) {
 		super();
 
@@ -86,13 +111,15 @@ export class HermesService extends Disposable implements IHermesService {
 		}
 
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration(HermesConfiguration.GatewayUrl) || e.affectsConfiguration(HermesConfiguration.AuthToken)) {
+			const urlChanged = e.affectsConfiguration(HermesConfiguration.GatewayUrl);
+			// Moving the token from settings.json to the secret store clears the setting; that is not a new token
+			const settingsToken = this.configurationService.getValue<unknown>(HermesConfiguration.AuthToken);
+			const tokenChanged = e.affectsConfiguration(HermesConfiguration.AuthToken) && typeof settingsToken === 'string' && !!settingsToken.trim();
+			if (urlChanged || tokenChanged) {
 				const newUrl = this.configurationService.getValue<string>(HermesConfiguration.GatewayUrl) || '';
 				this._gatewayUrl = newUrl || DEFAULT_HERMES_GATEWAY_URL;
 				if (newUrl && this.configurationService.getValue<boolean>(HermesConfiguration.AutoConnect)) {
-					this.connect(newUrl).catch(err => {
-						this.logService.warn('[hermes] Auto-reconnect failed:', err);
-					});
+					this._settingsReconnect.schedule();
 				}
 			}
 		}));
@@ -104,41 +131,100 @@ export class HermesService extends Disposable implements IHermesService {
 		}
 	}
 
+	/**
+	 * Connects to the gateway. The newest call wins: an attempt that is replaced by a later `connect`
+	 * or `disconnect` closes its own connection, leaves the connection state alone and reports the
+	 * outcome of the newest attempt instead (or a cancellation error after `disconnect`).
+	 */
 	async connect(url?: string, authToken?: string): Promise<void> {
 		const targetUrl = (url ?? this.configurationService.getValue<string>(HermesConfiguration.GatewayUrl) ?? DEFAULT_HERMES_GATEWAY_URL).trim();
-		const token = authToken ?? this.configurationService.getValue<string>(HermesConfiguration.AuthToken);
 
 		if (!targetUrl) {
 			throw new Error('Hermes gateway URL is empty');
 		}
 
+		this._settingsReconnect.cancel();
+		const generation = ++this._connectGeneration;
+		this._currentConnect = undefined;
+		const attempt = this.doConnect(generation, targetUrl, authToken);
+		if (generation === this._connectGeneration) {
+			this._currentConnect = attempt;
+		}
+		return attempt;
+	}
+
+	private async doConnect(generation: number, targetUrl: string, authToken: string | undefined): Promise<void> {
 		this._gatewayUrl = targetUrl;
 		this._lastError = undefined;
 		this.setConnectionState(HermesConnectionState.Connecting);
 
 		try {
-			if (this._bridgeService) {
-				await this._bridgeService.gatewayConnect(targetUrl, token);
-			} else {
-				await this._client.connect(targetUrl, token);
-			}
-			this.setConnectionState(HermesConnectionState.Connected);
-			this.logService.info(`[hermes] Connected to gateway at ${targetUrl}`);
+			await this.connectTransport(generation, targetUrl, authToken);
 		} catch (err) {
-			this._lastError = err instanceof Error ? err.message : String(err);
-			this.setConnectionState(HermesConnectionState.Error);
-			throw err;
+			if (generation === this._connectGeneration) {
+				this._lastError = err instanceof Error ? err.message : String(err);
+				this.setConnectionState(HermesConnectionState.Error);
+				throw err;
+			}
+		}
+
+		if (generation !== this._connectGeneration) {
+			if (this._currentConnect) {
+				return this._currentConnect;
+			}
+			throw new CancellationError();
+		}
+		this.setConnectionState(HermesConnectionState.Connected);
+		this.logService.info(`[hermes] Connected to gateway at ${redactGatewayUrl(targetUrl)}`);
+	}
+
+	private async connectTransport(generation: number, targetUrl: string, authToken: string | undefined): Promise<void> {
+		// Read when connecting, so that a reconnect uses the token stored by then
+		const token = authToken ?? await readHermesSecret(HermesSecretKey.GatewayAuthToken, this.secretStorageService, this.configurationService, this.logService);
+		if (generation !== this._connectGeneration) {
+			return;
+		}
+		this._transportGeneration = generation;
+		if (this._bridgeService) {
+			await this._bridgeService.gatewayConnect(targetUrl, token || undefined);
+		} else {
+			await this._client.connect(targetUrl, token || undefined);
+		}
+		if (generation !== this._connectGeneration && this._transportGeneration === generation) {
+			// Replaced while the socket was opening, and no newer attempt has replaced the socket yet
+			this._transportGeneration = 0;
+			this.disconnectTransport();
 		}
 	}
 
+	private reconnectFromSettings(): void {
+		const url = this.configurationService.getValue<string>(HermesConfiguration.GatewayUrl);
+		if (!url || !this.configurationService.getValue<boolean>(HermesConfiguration.AutoConnect)) {
+			return;
+		}
+		this.connect(url).catch(err => {
+			if (!isCancellationError(err)) {
+				this.logService.warn('[hermes] Auto-reconnect failed:', err instanceof Error ? err.message : String(err));
+			}
+		});
+	}
+
 	disconnect(): void {
+		this._settingsReconnect.cancel();
+		this._connectGeneration++;
+		this._currentConnect = undefined;
+		this._transportGeneration = 0;
+		this.disconnectTransport();
+		this._lastError = undefined;
+		this.setConnectionState(HermesConnectionState.Disconnected);
+	}
+
+	private disconnectTransport(): void {
 		if (this._bridgeService) {
 			this._bridgeService.gatewayDisconnect().catch(() => undefined);
 		} else {
 			this._client.disconnect();
 		}
-		this._lastError = undefined;
-		this.setConnectionState(HermesConnectionState.Disconnected);
 	}
 
 	private request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -179,12 +265,13 @@ export class HermesService extends Disposable implements IHermesService {
 		}
 	}
 
-	async gatewayHttpRequest<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+	async gatewayHttpRequest<T = unknown>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
 		if (this._connectionState !== HermesConnectionState.Connected) {
 			throw new Error('Not connected to Hermes gateway');
 		}
+		const timeout = timeoutMs ?? defaultGatewayHttpTimeout(method);
 		if (this._bridgeService) {
-			const res = await this._bridgeService.gatewayHttpRequest(method, path, body);
+			const res = await this._bridgeService.gatewayHttpRequest(method, path, body, timeout);
 			if (!res.ok) {
 				const err = new Error(res.error || `Hermes API error (${res.status})`) as Error & { status?: number };
 				err.status = res.status;
@@ -194,12 +281,23 @@ export class HermesService extends Disposable implements IHermesService {
 		}
 		const parsed = new URL(this._gatewayUrl);
 		const proto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
-		const resp = await fetch(`${proto}//${parsed.host}${path}`, {
-			method,
-			headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-			body: body !== undefined ? JSON.stringify(body) : undefined,
-		});
-		const text = await resp.text();
+		let resp: Response;
+		let text: string;
+		try {
+			// The timeout also covers reading the response body
+			resp = await fetch(`${proto}//${parsed.host}${path}`, {
+				method,
+				headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+				body: body !== undefined ? JSON.stringify(body) : undefined,
+				signal: AbortSignal.timeout(timeout),
+			});
+			text = await resp.text();
+		} catch (err) {
+			if (err instanceof Error && err.name === 'TimeoutError') {
+				throw new Error(`Hermes gateway did not answer ${method.toUpperCase()} ${path} within ${Math.round(timeout / 1000)} seconds`);
+			}
+			throw err;
+		}
 		let data: unknown = undefined;
 		try {
 			data = text ? JSON.parse(text) : undefined;

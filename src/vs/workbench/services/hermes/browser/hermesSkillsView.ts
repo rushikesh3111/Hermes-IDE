@@ -33,6 +33,18 @@ const hermesSkillsIcon = registerIcon('hermes-skills-view-icon', Codicon.book, l
 type SkillFilter = 'all' | 'custom' | 'bundled' | 'hub' | 'enabled' | 'disabled';
 type SkillViewMode = 'list' | 'detail' | 'create' | 'edit' | 'import';
 
+/**
+ * What the user typed into the create, edit or import form, kept so that re-rendering the
+ * form does not lose it. The import form uses `name` for the fallback name and `content`
+ * for the pasted SKILL.md; the other forms use `content` for the instructions.
+ */
+interface ISkillFormDraft {
+	name: string;
+	category: string;
+	description: string;
+	content: string;
+}
+
 export class HermesSkillsViewPane extends ViewPane {
 	private _bodyEl: HTMLElement | undefined;
 	private _listEl: HTMLElement | undefined;
@@ -42,10 +54,15 @@ export class HermesSkillsViewPane extends ViewPane {
 	private _selectedSkill: IHermesSkillItem | undefined;
 	private _selectedDetail: IHermesSkillDetail | undefined;
 	private _detailLoading = false;
+	/** Identifies the latest detail request, so an older reply that arrives late is ignored. */
+	private _detailRequestId = 0;
 	private _detailError: string | undefined;
 	private _confirmDelete = false;
 	private _busy = false;
 	private _formError: string | undefined;
+	private _draft: ISkillFormDraft = { name: '', category: '', description: '', content: '' };
+	/** Whether the create, edit or import form is what is currently rendered. */
+	private _formRendered = false;
 
 	constructor(
 		options: IViewPaneOptions,
@@ -65,6 +82,9 @@ export class HermesSkillsViewPane extends ViewPane {
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 		this._register(this.ecosystemService.onDidChangeSkills(() => {
+			if (this._formRendered && this.ecosystemService.isConnected) {
+				return; // leave an open form alone: the list can change at any time (e.g. when the agent manages a skill)
+			}
 			if (this._mode === 'list' && this._listEl && this.ecosystemService.isConnected) {
 				this.renderSkillCards(this._listEl);
 			} else {
@@ -96,8 +116,8 @@ export class HermesSkillsViewPane extends ViewPane {
 
 	override setVisible(visible: boolean): void {
 		super.setVisible(visible);
-		if (visible && this.ecosystemService.isConnected && this.ecosystemService.skills.length === 0 && !this.ecosystemService.skillsLoading) {
-			this.ecosystemService.refreshSkills(false).catch(() => undefined);
+		if (visible && this.ecosystemService.isConnected) {
+			this.ecosystemService.refreshSkills(false).catch(() => undefined); // refetches only once the cached list has expired
 		}
 	}
 
@@ -121,14 +141,21 @@ export class HermesSkillsViewPane extends ViewPane {
 		this._mode = 'detail';
 		this.renderContent();
 
+		const requestId = ++this._detailRequestId;
+		let detail: IHermesSkillDetail | undefined;
+		let error: string | undefined;
 		try {
-			this._selectedDetail = await this.ecosystemService.getSkillContent(skill.name);
+			detail = await this.ecosystemService.getSkillContent(skill.name);
 		} catch (err) {
-			this._detailError = err instanceof Error ? err.message : String(err);
-		} finally {
-			this._detailLoading = false;
-			this.renderContent();
+			error = err instanceof Error ? err.message : String(err);
 		}
+		if (requestId !== this._detailRequestId || this._selectedSkill !== skill) {
+			return; // another skill was opened in the meantime
+		}
+		this._selectedDetail = detail;
+		this._detailError = error;
+		this._detailLoading = false;
+		this.renderContent();
 	}
 
 	private renderContent(): void {
@@ -136,6 +163,7 @@ export class HermesSkillsViewPane extends ViewPane {
 			return;
 		}
 		dom.clearNode(this._bodyEl);
+		this._formRendered = false;
 
 		if (!this.ecosystemService.isConnected) {
 			this._listEl = undefined;
@@ -158,10 +186,12 @@ export class HermesSkillsViewPane extends ViewPane {
 
 		if (this._mode === 'create' || this._mode === 'edit') {
 			this.renderSkillForm(this._mode === 'edit');
+			this._formRendered = true;
 			return;
 		}
 		if (this._mode === 'import') {
 			this.renderImportForm();
+			this._formRendered = true;
 			return;
 		}
 		if (this._mode === 'detail' && this._selectedSkill) {
@@ -186,6 +216,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		addBtn.textContent = localize('hermes.skills.addCustom', "+ Add Custom Skill");
 		addBtn.addEventListener('click', () => {
 			this._formError = undefined;
+			this._draft = { name: '', category: 'custom', description: '', content: '' };
 			this._mode = 'create';
 			this.renderContent();
 		});
@@ -195,6 +226,7 @@ export class HermesSkillsViewPane extends ViewPane {
 		importBtn.textContent = localize('hermes.skills.import', "Import");
 		importBtn.addEventListener('click', () => {
 			this._formError = undefined;
+			this._draft = { name: '', category: 'custom', description: '', content: '' };
 			this._mode = 'import';
 			this.renderContent();
 		});
@@ -390,7 +422,8 @@ export class HermesSkillsViewPane extends ViewPane {
 		const actions = dom.append(content, dom.$('div'));
 		actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
 
-		const toggleBtn = dom.append(actions, dom.$('button', { type: 'button', disabled: this._busy })) as HTMLButtonElement;
+		const toggleBtn = dom.append(actions, dom.$('button', { type: 'button' })) as HTMLButtonElement;
+		toggleBtn.disabled = this._busy; // a `disabled` attribute disables the button whatever its value
 		toggleBtn.style.cssText = 'padding:4px 10px;border-radius:3px;border:none;background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);cursor:pointer;font-size:11px;';
 		toggleBtn.textContent = skill.enabled ? 'Disable' : 'Enable';
 		toggleBtn.addEventListener('click', async () => {
@@ -409,17 +442,26 @@ export class HermesSkillsViewPane extends ViewPane {
 		});
 
 		if (skill.isCustom) {
-			const editBtn = dom.append(actions, dom.$('button', { type: 'button', disabled: this._busy || !this._selectedDetail })) as HTMLButtonElement;
+			const editBtn = dom.append(actions, dom.$('button', { type: 'button' })) as HTMLButtonElement;
+			editBtn.disabled = this._busy || !this._selectedDetail;
 			editBtn.style.cssText = 'padding:4px 10px;border-radius:3px;border:none;background:var(--vscode-button-background);color:var(--vscode-button-foreground);cursor:pointer;font-size:11px;';
 			editBtn.textContent = 'Edit';
 			editBtn.addEventListener('click', () => {
+				const parsedExisting = this._selectedDetail ? parseSkillFrontmatter(this._selectedDetail.content) : undefined;
 				this._formError = undefined;
+				this._draft = {
+					name: skill.name,
+					category: skill.category,
+					description: parsedExisting?.description ?? skill.description,
+					content: parsedExisting?.body ?? '',
+				};
 				this._mode = 'edit';
 				this.renderContent();
 			});
 
 			if (!this._confirmDelete) {
-				const delBtn = dom.append(actions, dom.$('button', { type: 'button', disabled: this._busy })) as HTMLButtonElement;
+				const delBtn = dom.append(actions, dom.$('button', { type: 'button' })) as HTMLButtonElement;
+				delBtn.disabled = this._busy;
 				delBtn.style.cssText = 'padding:4px 10px;border-radius:3px;border:none;background:rgba(248,81,73,0.2);color:#f85149;cursor:pointer;font-size:11px;';
 				delBtn.textContent = 'Delete';
 				delBtn.addEventListener('click', () => {
@@ -427,7 +469,8 @@ export class HermesSkillsViewPane extends ViewPane {
 					this.renderContent();
 				});
 			} else {
-				const confirmBtn = dom.append(actions, dom.$('button', { type: 'button', disabled: this._busy })) as HTMLButtonElement;
+				const confirmBtn = dom.append(actions, dom.$('button', { type: 'button' })) as HTMLButtonElement;
+				confirmBtn.disabled = this._busy;
 				confirmBtn.style.cssText = 'padding:4px 10px;border-radius:3px;border:none;background:#da3633;color:#fff;cursor:pointer;font-size:11px;font-weight:600;';
 				confirmBtn.textContent = 'Confirm Delete';
 				confirmBtn.addEventListener('click', async () => {
@@ -478,10 +521,7 @@ export class HermesSkillsViewPane extends ViewPane {
 
 	private renderSkillForm(isEdit: boolean): void {
 		if (!this._bodyEl) { return; }
-
-		const parsedExisting = isEdit && this._selectedDetail
-			? parseSkillFrontmatter(this._selectedDetail.content)
-			: undefined;
+		const draft = this._draft;
 
 		const header = dom.append(this._bodyEl, dom.$('div'));
 		header.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px;border-bottom:1px solid var(--vscode-panel-border);';
@@ -499,24 +539,23 @@ export class HermesSkillsViewPane extends ViewPane {
 		const form = dom.append(this._bodyEl, dom.$('div'));
 		form.style.cssText = 'flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;';
 
-		if (this._formError) {
-			const err = dom.append(form, dom.$('div'));
-			err.style.cssText = 'padding:6px 8px;border-radius:3px;border:1px solid var(--vscode-inputValidation-errorBorder);background:var(--vscode-inputValidation-errorBackground);color:var(--vscode-errorForeground);font-size:11px;';
-			err.textContent = this._formError;
-		}
+		const errorEl = dom.append(form, dom.$('div'));
+		errorEl.style.cssText = 'padding:6px 8px;border-radius:3px;border:1px solid var(--vscode-inputValidation-errorBorder);background:var(--vscode-inputValidation-errorBackground);color:var(--vscode-errorForeground);font-size:11px;';
 
-		const mkInput = (label: string, placeholder: string, value: string, disabled = false): HTMLInputElement => {
+		// Every input writes to the draft, so a re-render (or a failed save) keeps what was typed
+		const mkInput = (label: string, placeholder: string, value: string, disabled: boolean, onInput: (value: string) => void): void => {
 			const lbl = dom.append(form, dom.$('label'));
 			lbl.style.cssText = 'font-weight:600;font-size:11px;';
 			lbl.textContent = label;
-			const inp = dom.append(form, dom.$('input', { type: 'text', placeholder, value, disabled })) as HTMLInputElement;
+			const inp = dom.append(form, dom.$('input', { type: 'text', placeholder, value })) as HTMLInputElement;
+			inp.disabled = disabled;
 			inp.style.cssText = 'padding:5px 8px;border-radius:3px;border:1px solid var(--vscode-input-border);background:var(--vscode-input-background);color:var(--vscode-input-foreground);font-size:12px;';
-			return inp;
+			inp.addEventListener('input', () => onInput(inp.value));
 		};
 
-		const nameInput = mkInput('Skill Name (kebab-case)', 'e.g. kubernetes-troubleshooting', isEdit ? (this._selectedSkill?.name ?? '') : '', isEdit);
-		const catInput = mkInput('Category', 'e.g. devops, custom, python', isEdit ? (this._selectedSkill?.category ?? 'custom') : 'custom', isEdit);
-		const descInput = mkInput('Description', 'Short description of when Hermes should use this skill', isEdit ? (parsedExisting?.description ?? this._selectedSkill?.description ?? '') : '');
+		mkInput(localize('hermes.skills.form.name', "Skill Name (kebab-case)"), localize('hermes.skills.form.namePlaceholder', "e.g. kubernetes-troubleshooting"), draft.name, isEdit, value => { draft.name = value; });
+		mkInput(localize('hermes.skills.form.category', "Category"), localize('hermes.skills.form.categoryPlaceholder', "e.g. devops, custom, python"), draft.category, isEdit, value => { draft.category = value; });
+		mkInput(localize('hermes.skills.form.description', "Description"), localize('hermes.skills.form.descriptionPlaceholder', "Short description of when Hermes should use this skill"), draft.description, false, value => { draft.description = value; });
 
 		const instLbl = dom.append(form, dom.$('label'));
 		instLbl.style.cssText = 'font-weight:600;font-size:11px;';
@@ -525,39 +564,55 @@ export class HermesSkillsViewPane extends ViewPane {
 		const instArea = dom.append(form, dom.$('textarea', {
 			placeholder: '## Workflow\n1. Step one...\n2. Step two...',
 		})) as HTMLTextAreaElement;
-		instArea.value = isEdit ? (parsedExisting?.body ?? '') : '';
+		instArea.value = draft.content;
 		instArea.style.cssText = 'min-height:180px;flex:1;padding:6px 8px;border-radius:3px;border:1px solid var(--vscode-input-border);background:var(--vscode-input-background);color:var(--vscode-input-foreground);font-family:var(--vscode-editor-font-family);font-size:12px;resize:vertical;';
+		instArea.addEventListener('input', () => { draft.content = instArea.value; });
 
-		const saveBtn = dom.append(form, dom.$('button', { type: 'button', disabled: this._busy })) as HTMLButtonElement;
+		const saveBtn = dom.append(form, dom.$('button', { type: 'button' })) as HTMLButtonElement;
 		saveBtn.style.cssText = 'padding:6px 12px;border-radius:3px;border:none;background:var(--vscode-button-background);color:var(--vscode-button-foreground);cursor:pointer;font-size:12px;font-weight:600;';
-		saveBtn.textContent = this._busy ? 'Saving...' : (isEdit ? 'Save Changes' : 'Create Skill');
+		const updateStatus = () => {
+			errorEl.textContent = this._formError ?? '';
+			errorEl.style.display = this._formError ? '' : 'none';
+			saveBtn.disabled = this._busy;
+			saveBtn.textContent = this._busy
+				? localize('hermes.skills.saving', "Saving...")
+				: isEdit ? localize('hermes.skills.saveChanges', "Save Changes") : localize('hermes.skills.createSkill', "Create Skill");
+		};
+		updateStatus();
 		saveBtn.addEventListener('click', async () => {
+			if (this._busy) {
+				return;
+			}
+			// Only the status changes while saving; the form is not rebuilt, so nothing typed is lost
 			this._formError = undefined;
 			this._busy = true;
-			this.renderContent();
+			updateStatus();
 			try {
-				if (isEdit && this._selectedSkill) {
-					const md = buildSkillMarkdown(this._selectedSkill.name, descInput.value, instArea.value);
-					await this.ecosystemService.updateSkill(this._selectedSkill.name, md);
-					this.notificationService.info(`Updated custom skill '${this._selectedSkill.name}'.`);
-					await this.openSkillByName(this._selectedSkill.name);
+				const skill = this._selectedSkill;
+				if (isEdit && skill) {
+					// Pass the current SKILL.md so its other frontmatter fields are kept
+					const md = buildSkillMarkdown(skill.name, draft.description, draft.content, this._selectedDetail?.content);
+					await this.ecosystemService.updateSkill(skill.name, md);
+					this.notificationService.info(localize('hermes.skills.updated', "Updated custom skill '{0}'.", skill.name));
+					await this.openSkillByName(skill.name);
 				} else {
-					const createdName = nameInput.value.trim();
-					await this.ecosystemService.createSkill(createdName, descInput.value, catInput.value, instArea.value);
-					this.notificationService.info(`Created custom skill '${createdName}'.`);
+					const createdName = draft.name.trim();
+					await this.ecosystemService.createSkill(createdName, draft.description, draft.category, draft.content);
+					this.notificationService.info(localize('hermes.skills.created', "Created custom skill '{0}'.", createdName));
 					await this.openSkillByName(createdName);
 				}
 			} catch (err) {
 				this._formError = err instanceof Error ? err.message : String(err);
 			} finally {
 				this._busy = false;
-				this.renderContent();
+				this.updateFormStatus(saveBtn, updateStatus);
 			}
 		});
 	}
 
 	private renderImportForm(): void {
 		if (!this._bodyEl) { return; }
+		const draft = this._draft;
 
 		const header = dom.append(this._bodyEl, dom.$('div'));
 		header.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px;border-bottom:1px solid var(--vscode-panel-border);';
@@ -575,46 +630,71 @@ export class HermesSkillsViewPane extends ViewPane {
 		const form = dom.append(this._bodyEl, dom.$('div'));
 		form.style.cssText = 'flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;';
 
-		if (this._formError) {
-			const err = dom.append(form, dom.$('div'));
-			err.style.cssText = 'padding:6px 8px;border-radius:3px;border:1px solid var(--vscode-inputValidation-errorBorder);background:var(--vscode-inputValidation-errorBackground);color:var(--vscode-errorForeground);font-size:11px;';
-			err.textContent = this._formError;
-		}
+		const errorEl = dom.append(form, dom.$('div'));
+		errorEl.style.cssText = 'padding:6px 8px;border-radius:3px;border:1px solid var(--vscode-inputValidation-errorBorder);background:var(--vscode-inputValidation-errorBackground);color:var(--vscode-errorForeground);font-size:11px;';
 
 		const fileInput = dom.append(form, dom.$('input', { type: 'file', accept: '.md,.txt' })) as HTMLInputElement;
-		const nameInput = dom.append(form, dom.$('input', { type: 'text', placeholder: 'Fallback skill name (if not in frontmatter)' })) as HTMLInputElement;
+		const nameInput = dom.append(form, dom.$('input', { type: 'text', placeholder: localize('hermes.skills.import.namePlaceholder', "Fallback skill name (if not in frontmatter)"), value: draft.name })) as HTMLInputElement;
 		nameInput.style.cssText = 'padding:5px 8px;border-radius:3px;border:1px solid var(--vscode-input-border);background:var(--vscode-input-background);color:var(--vscode-input-foreground);font-size:12px;';
+		nameInput.addEventListener('input', () => { draft.name = nameInput.value; });
 
 		const rawArea = dom.append(form, dom.$('textarea', { placeholder: 'Paste SKILL.md contents here...' })) as HTMLTextAreaElement;
+		rawArea.value = draft.content;
 		rawArea.style.cssText = 'min-height:180px;flex:1;padding:6px 8px;border-radius:3px;border:1px solid var(--vscode-input-border);background:var(--vscode-input-background);color:var(--vscode-input-foreground);font-family:var(--vscode-editor-font-family);font-size:12px;';
+		rawArea.addEventListener('input', () => { draft.content = rawArea.value; });
 
 		fileInput.addEventListener('change', () => {
 			const file = fileInput.files?.[0];
 			if (!file) { return; }
 			if (!nameInput.value.trim()) {
 				nameInput.value = file.name.replace(/\.(md|txt)$/i, '');
+				draft.name = nameInput.value;
 			}
-			file.text().then(txt => { rawArea.value = txt; }).catch(() => undefined);
+			file.text().then(txt => {
+				rawArea.value = txt;
+				draft.content = txt;
+			}).catch(() => undefined);
 		});
 
-		const importBtn = dom.append(form, dom.$('button', { type: 'button', disabled: this._busy })) as HTMLButtonElement;
+		const importBtn = dom.append(form, dom.$('button', { type: 'button' })) as HTMLButtonElement;
 		importBtn.style.cssText = 'padding:6px 12px;border-radius:3px;border:none;background:var(--vscode-button-background);color:var(--vscode-button-foreground);cursor:pointer;font-size:12px;font-weight:600;';
-		importBtn.textContent = this._busy ? 'Importing...' : 'Import Skill';
+		const updateStatus = () => {
+			errorEl.textContent = this._formError ?? '';
+			errorEl.style.display = this._formError ? '' : 'none';
+			importBtn.disabled = this._busy;
+			importBtn.textContent = this._busy ? localize('hermes.skills.importing', "Importing...") : localize('hermes.skills.importSkill', "Import Skill");
+		};
+		updateStatus();
 		importBtn.addEventListener('click', async () => {
+			if (this._busy) {
+				return;
+			}
 			this._formError = undefined;
 			this._busy = true;
-			this.renderContent();
+			updateStatus();
 			try {
-				const importedName = await this.ecosystemService.importSkill(rawArea.value, nameInput.value, 'custom');
-				this.notificationService.info(`Imported skill '${importedName}'.`);
+				const importedName = await this.ecosystemService.importSkill(draft.content, draft.name, 'custom');
+				this.notificationService.info(localize('hermes.skills.imported', "Imported skill '{0}'.", importedName));
 				await this.openSkillByName(importedName);
 			} catch (err) {
 				this._formError = err instanceof Error ? err.message : String(err);
 			} finally {
 				this._busy = false;
-				this.renderContent();
+				this.updateFormStatus(importBtn, updateStatus);
 			}
 		});
+	}
+
+	/**
+	 * Called when a form submit finished: updates the form in place if it is still shown,
+	 * otherwise re-renders (e.g. the detail view opened after a successful save).
+	 */
+	private updateFormStatus(submitBtn: HTMLButtonElement, updateStatus: () => void): void {
+		if (this._formRendered && submitBtn.isConnected) {
+			updateStatus();
+		} else {
+			this.renderContent();
+		}
 	}
 }
 

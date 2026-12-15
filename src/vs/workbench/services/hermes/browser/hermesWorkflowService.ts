@@ -50,16 +50,29 @@ export interface ISerializedStagedChange {
 	readonly appliedToDisk?: boolean;
 }
 
+/** Shell syntax that chains, pipes, redirects or substitutes commands. */
+const SHELL_COMPOSITION = /[;&|`<>\n\r]|\$\(/;
+/** Programs that run code given inline, so their first words say nothing about what runs. */
+const INLINE_CODE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'eval', 'exec', 'env', 'sudo', 'xargs', 'python', 'python3', 'node', 'deno', 'bun', 'perl', 'ruby', 'php', 'pwsh', 'powershell', 'cmd', 'npx', 'pnpx']);
+
 /**
  * Extracts a concise, safe rule key from a shell command (ignoring leading `cd <dir> &&`).
+ * A command that chains, pipes, redirects or substitutes other commands, or that runs inline code,
+ * gets the whole command as its key, so that allowing it never allows a different command.
  */
 export function extractCommandRule(command: string): string {
 	let trimmed = command.trim();
-	const cdPrefix = trimmed.match(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*(.+)$/);
-	if (cdPrefix?.[1]) {
-		trimmed = cdPrefix[1].trim();
+	const cdPrefix = trimmed.match(/^cd\s+(?<dir>"[^"]+"|'[^']+'|\S+)\s*&&\s*(?<rest>.+)$/s);
+	if (cdPrefix?.groups && !/[`$]/.test(cdPrefix.groups.dir)) {
+		trimmed = cdPrefix.groups.rest.trim();
+	}
+	if (SHELL_COMPOSITION.test(trimmed)) {
+		return command.trim();
 	}
 	const tokens = trimmed.split(/\s+/).filter(Boolean);
+	if (tokens.length > 0 && INLINE_CODE_RUNNERS.has(tokens[0].toLowerCase())) {
+		return command.trim();
+	}
 	if (tokens.length === 0) {
 		return command.trim();
 	}

@@ -6,6 +6,7 @@
 import * as dom from '../../../../base/browser/dom.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
@@ -38,6 +39,10 @@ export class HermesConnectorsViewPane extends ViewPane {
 	private _searchQuery = '';
 	private _filter: ConnectorFilter = 'all';
 	private _configuringConnector: IHermesConnectorItem | undefined;
+	/** Values typed into the setup form (env var name to value), kept so a re-render does not clear them. */
+	private readonly _configValues = new Map<string, string>();
+	/** Whether the setup form is what is currently rendered. */
+	private _configFormRendered = false;
 	private readonly _busy = new Set<string>();
 
 	constructor(
@@ -56,7 +61,12 @@ export class HermesConnectorsViewPane extends ViewPane {
 		@INotificationService private readonly notificationService: INotificationService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
-		this._register(this.ecosystemService.onDidChangeConnectors(() => this.renderContent()));
+		this._register(this.ecosystemService.onDidChangeConnectors(() => {
+			if (this._configFormRendered && this.ecosystemService.isConnected) {
+				return; // leave an open setup form alone: a background refresh must not interrupt typing
+			}
+			this.renderContent();
+		}));
 	}
 
 	protected override renderBody(container: HTMLElement): void {
@@ -77,8 +87,8 @@ export class HermesConnectorsViewPane extends ViewPane {
 
 	override setVisible(visible: boolean): void {
 		super.setVisible(visible);
-		if (visible && this.ecosystemService.isConnected && this.ecosystemService.connectors.length === 0 && !this.ecosystemService.connectorsLoading) {
-			this.ecosystemService.refreshConnectors(false).catch(() => undefined);
+		if (visible && this.ecosystemService.isConnected) {
+			this.ecosystemService.refreshConnectors(false).catch(() => undefined); // refetches only once the cached list has expired
 		}
 	}
 
@@ -87,6 +97,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 			return;
 		}
 		dom.clearNode(this._bodyEl);
+		this._configFormRendered = false;
 
 		if (!this.ecosystemService.isConnected) {
 			const box = dom.append(this._bodyEl, dom.$('div'));
@@ -108,6 +119,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 
 		if (this._configuringConnector) {
 			this.renderConfigForm(this._configuringConnector);
+			this._configFormRendered = true;
 			return;
 		}
 
@@ -279,7 +291,8 @@ export class HermesConnectorsViewPane extends ViewPane {
 		};
 
 		const mkBtn = (label: string, primary: boolean, onClick: () => void) => {
-			const b = dom.append(actions, dom.$('button', { type: 'button', disabled: isBusy })) as HTMLButtonElement;
+			const b = dom.append(actions, dom.$('button', { type: 'button' })) as HTMLButtonElement;
+			b.disabled = isBusy; // a `disabled` attribute disables the button whatever its value
 			b.textContent = isBusy ? '...' : label;
 			b.style.cssText = `padding:2px 8px;border-radius:3px;border:none;cursor:${isBusy ? 'wait' : 'pointer'};font-size:11px;background:${primary ? 'var(--vscode-button-background)' : 'var(--vscode-button-secondaryBackground)'};color:${primary ? 'var(--vscode-button-foreground)' : 'var(--vscode-button-secondaryForeground)'};`;
 			b.addEventListener('click', onClick);
@@ -290,6 +303,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 			mkBtn(conn.requiredEnv.length > 0 ? 'Configure & Connect' : 'Install', true, () => {
 				if (conn.requiredEnv.length > 0) {
 					this._configuringConnector = conn;
+					this._configValues.clear();
 					this.renderContent();
 				} else {
 					run('install', async () => {
@@ -305,8 +319,9 @@ export class HermesConnectorsViewPane extends ViewPane {
 			if (conn.authType === 'oauth') {
 				mkBtn('Sign In', true, () => run('auth', async () => {
 					const authRes = await this.ecosystemService.authenticateConnector(conn.name);
-					if (authRes.auth_url) {
-						await this.openerService.open(URI.parse(authRes.auth_url));
+					const authUri = authRes.auth_url ? URI.parse(authRes.auth_url) : undefined;
+					if (authUri && (authUri.scheme === Schemas.http || authUri.scheme === Schemas.https)) {
+						await this.openerService.open(authUri);
 					} else if (authRes.message) {
 						this.notificationService.info(authRes.message);
 					}
@@ -337,6 +352,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 		backBtn.textContent = '← Cancel';
 		backBtn.addEventListener('click', () => {
 			this._configuringConnector = undefined;
+			this._configValues.clear();
 			this.renderContent();
 		});
 		const title = dom.append(header, dom.$('span'));
@@ -350,7 +366,7 @@ export class HermesConnectorsViewPane extends ViewPane {
 		info.style.cssText = 'font-size:11px;color:var(--vscode-descriptionForeground);line-height:1.4;';
 		info.textContent = 'Credentials are sent directly to the connected Hermes backend (.env) and are never stored in browser/local storage.';
 
-		const inputs = new Map<string, HTMLInputElement>();
+		// Typed values live in `_configValues`, so a re-render of the form does not clear them
 		for (const spec of conn.requiredEnv) {
 			const lbl = dom.append(form, dom.$('label'));
 			lbl.style.cssText = 'font-weight:600;font-size:11px;';
@@ -360,35 +376,55 @@ export class HermesConnectorsViewPane extends ViewPane {
 				placeholder: spec.prompt,
 			})) as HTMLInputElement;
 			inp.style.cssText = 'padding:5px 8px;border-radius:3px;border:1px solid var(--vscode-input-border);background:var(--vscode-input-background);color:var(--vscode-input-foreground);font-size:12px;';
-			inputs.set(spec.name, inp);
+			inp.value = this._configValues.get(spec.name) ?? '';
+			inp.addEventListener('input', () => { this._configValues.set(spec.name, inp.value); });
 		}
 
 		const submitBtn = dom.append(form, dom.$('button', { type: 'button' })) as HTMLButtonElement;
 		submitBtn.style.cssText = 'padding:6px 12px;border-radius:3px;border:none;background:var(--vscode-button-background);color:var(--vscode-button-foreground);cursor:pointer;font-size:12px;font-weight:600;';
-		submitBtn.textContent = 'Install & Connect';
+		// Stays disabled for as long as an install of this connector is in flight, even after a re-render
+		const updateSubmitState = () => {
+			const installing = this._busy.has(conn.name);
+			submitBtn.disabled = installing;
+			submitBtn.textContent = installing
+				? localize('hermes.connectors.connecting', "Connecting...")
+				: localize('hermes.connectors.installAndConnect', "Install & Connect");
+		};
+		updateSubmitState();
 		submitBtn.addEventListener('click', async () => {
+			if (this._busy.has(conn.name)) {
+				return;
+			}
 			const env: Record<string, string> = {};
 			for (const spec of conn.requiredEnv) {
-				const val = inputs.get(spec.name)?.value.trim() ?? '';
+				const val = this._configValues.get(spec.name)?.trim() ?? '';
 				if (spec.required && !val) {
-					this.notificationService.error(`${spec.name} is required.`);
+					this.notificationService.error(localize('hermes.connectors.envRequired', "{0} is required.", spec.name));
 					return;
 				}
 				if (val) {
 					env[spec.name] = val;
 				}
 			}
-			submitBtn.disabled = true;
-			submitBtn.textContent = 'Connecting...';
+			this._busy.add(conn.name);
+			updateSubmitState();
 			try {
 				await this.ecosystemService.installConnector(conn.name, env);
-				this._configuringConnector = undefined;
-				this.notificationService.info(`Connector '${conn.name}' installed and configured.`);
-				this.renderContent();
+				if (this._configuringConnector?.name === conn.name) {
+					this._configuringConnector = undefined;
+					this._configValues.clear();
+				}
+				this.notificationService.info(localize('hermes.connectors.installedConfigured', "Connector '{0}' installed and configured.", conn.name));
 			} catch (err) {
 				this.notificationService.error(err instanceof Error ? err.message : String(err));
-				submitBtn.disabled = false;
-				submitBtn.textContent = 'Install & Connect';
+			} finally {
+				this._busy.delete(conn.name);
+				const otherFormOpen = this._configFormRendered && this._configuringConnector !== undefined && this._configuringConnector.name !== conn.name;
+				if (this._configuringConnector?.name === conn.name && submitBtn.isConnected) {
+					updateSubmitState(); // the install failed: keep the form and what was typed
+				} else if (!otherFormOpen) {
+					this.renderContent();
+				}
 			}
 		});
 	}

@@ -177,11 +177,20 @@ export interface IHermesBridgeService {
 	disposeWorkspaceSnapshot(snapshotId: string): Promise<void>;
 	resolveSafeWorkspacePath(workspaceRoot: string, targetPath: string): Promise<IHermesSafePathResult>;
 
+	/**
+	 * Connects to the gateway, replacing the current connection. A connect that is still in progress
+	 * when `gatewayConnect` or `gatewayDisconnect` is called again closes its socket and fails.
+	 */
 	gatewayConnect(url: string, authToken?: string): Promise<void>;
 	gatewayDisconnect(): Promise<void>;
-	gatewayRequest(method: string, params?: Record<string, unknown>): Promise<unknown>;
+	/**
+	 * Sends a JSON-RPC request. It fails when the gateway does not answer within `timeoutMs`
+	 * (60 seconds by default) or when the connection closes first.
+	 */
+	gatewayRequest(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
 	gatewayRespondServerRequest(id: string | number, result?: unknown, error?: { code: number; message: string }): Promise<void>;
-	gatewayHttpRequest(method: string, path: string, body?: unknown): Promise<IHermesHttpResponse>;
+	/** Sends an HTTP request to the gateway; it fails after `timeoutMs` (60 seconds by default). */
+	gatewayHttpRequest(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<IHermesHttpResponse>;
 	deleteLocalSkill(name: string): Promise<IHermesSkillDeleteResult>;
 }
 

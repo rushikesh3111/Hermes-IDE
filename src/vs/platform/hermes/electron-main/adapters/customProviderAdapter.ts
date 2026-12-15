@@ -407,7 +407,7 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 			...(tools && tools.length > 0 ? { tools } : {}),
 		};
 
-		const timeoutCtrl = new StreamTimeoutController();
+		const timeoutCtrl = new StreamTimeoutController(undefined, undefined, res);
 		let upstream: Response;
 		try {
 			upstream = await fetch(endpoint, {
@@ -418,6 +418,9 @@ export class CustomProviderAdapter implements IBridgeAdapter {
 			});
 		} catch (err) {
 			timeoutCtrl.dispose();
+			if (timeoutCtrl.clientClosed) {
+				return { ok: false, status: 499, isRateLimit: false, message: 'The client cancelled the request' };
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			const classified = classifyProviderError(502, msg);
 			if (!options?.deferErrorResponse && !res.headersSent) {

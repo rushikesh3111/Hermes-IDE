@@ -13,6 +13,19 @@ interface IPendingRequest {
 	reject: (error: Error) => void;
 }
 
+const CONNECT_TIMEOUT_MS = 10_000;
+/** How long a gateway RPC may take before it fails, unless the caller passes its own timeout. */
+const GATEWAY_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * Hides credentials (such as `?token=`) in a gateway URL so that it can be logged or shown in an error.
+ */
+export function redactGatewayUrl(rawUrl: string): string {
+	return rawUrl
+		.replace(/(?<name>[?&][^=&#]*(?:token|ticket|secret|password|key|auth)[^=&#]*=)[^&#]*/gi, '$<name>REDACTED')
+		.replace(/(?<user>\/\/[^/?#@:]*:)[^/?#@]*@/, '$<user>REDACTED@');
+}
+
 /**
  * Browser-compatible JSON-RPC 2.0 WebSocket client for Hermes `tui_gateway`.
  */
@@ -21,6 +34,10 @@ export class HermesGatewayClient extends Disposable {
 	private _ws: WebSocket | undefined;
 	private _nextId = 1;
 	private readonly _pending = new Map<number, IPendingRequest>();
+	/** Increases with every connect and disconnect, so that an older connect attempt can tell it was replaced. */
+	private _connectGeneration = 0;
+	/** Fails the connect attempt that is waiting for its socket to open, if any. */
+	private _abortConnecting: ((error: Error) => void) | undefined;
 
 	private readonly _onDidReceiveEvent = this._register(new Emitter<IHermesGatewayEvent>());
 	readonly onDidReceiveEvent: Event<IHermesGatewayEvent> = this._onDidReceiveEvent.event;
@@ -38,58 +55,88 @@ export class HermesGatewayClient extends Disposable {
 		return this._ws !== undefined && this._ws.readyState === WebSocket.OPEN;
 	}
 
+	/**
+	 * Connects to the gateway, replacing any current connection. When `connect` or `disconnect` is
+	 * called again before this attempt finishes, this attempt closes its socket and fails.
+	 */
 	async connect(url: string, authToken?: string): Promise<void> {
 		this.disconnect();
+		const generation = this._connectGeneration;
+		const displayUrl = redactGatewayUrl(url);
 
 		const resolvedToken = authToken || await this.tryResolveLocalSessionToken(url);
+		if (generation !== this._connectGeneration) {
+			throw new Error(`Connecting to Hermes gateway at ${displayUrl} was replaced by a newer connection`);
+		}
 		const targetUrl = this.buildAuthenticatedUrl(url, resolvedToken);
 
 		await new Promise<void>((resolve, reject) => {
 			let settled = false;
-			const ws = new WebSocket(targetUrl);
+			let ws: WebSocket;
+			try {
+				ws = new WebSocket(targetUrl);
+			} catch {
+				reject(new Error(`Invalid Hermes gateway URL: ${displayUrl}`));
+				return;
+			}
 			this._ws = ws;
 
-			const timeout = setTimeout(() => {
-				if (!settled) {
-					settled = true;
-					ws.close();
-					reject(new Error(`Timed out connecting to Hermes gateway at ${url}`));
+			const fail = (error: Error) => {
+				if (settled) {
+					return;
 				}
-			}, 10000);
-
-			ws.onopen = () => {
-				if (!settled) {
-					settled = true;
-					clearTimeout(timeout);
-					try {
-						const capId = this._nextId++;
-						ws.send(JSON.stringify({ jsonrpc: '2.0', id: capId, method: 'client.capabilities', params: { server_requests: true } }));
-					} catch {
-						// best effort
-					}
-					resolve();
-				}
-			};
-
-			ws.onerror = () => {
-				if (!settled) {
-					settled = true;
-					clearTimeout(timeout);
-					reject(new Error(`Failed to connect to Hermes gateway at ${url}`));
-				}
-			};
-
-			ws.onclose = (ev) => {
+				settled = true;
 				clearTimeout(timeout);
-				const reason = ev.reason || (ev.code !== 1000 ? `Connection closed (code ${ev.code})` : undefined);
-				if (!settled) {
-					settled = true;
-					reject(new Error(reason ?? `Connection closed while connecting to ${url}`));
+				if (this._abortConnecting === fail) {
+					this._abortConnecting = undefined;
 				}
-				this.rejectAllPending(new Error(reason ?? 'Disconnected from Hermes gateway'));
+				// The socket never opened: close it without reporting a closed connection
+				ws.onopen = null;
+				ws.onclose = null;
+				ws.onerror = null;
+				ws.onmessage = null;
+				ws.close();
 				if (this._ws === ws) {
 					this._ws = undefined;
 				}
+				reject(error);
+			};
+			this._abortConnecting = fail;
+
+			const timeout = setTimeout(() => fail(new Error(`Timed out connecting to Hermes gateway at ${displayUrl}`)), CONNECT_TIMEOUT_MS);
+
+			ws.onopen = () => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				clearTimeout(timeout);
+				if (this._abortConnecting === fail) {
+					this._abortConnecting = undefined;
+				}
+				try {
+					const capId = this._nextId++;
+					ws.send(JSON.stringify({ jsonrpc: '2.0', id: capId, method: 'client.capabilities', params: { server_requests: true } }));
+				} catch {
+					// best effort
+				}
+				resolve();
+			};
+
+			ws.onerror = () => {
+				fail(new Error(`Failed to connect to Hermes gateway at ${displayUrl}`));
+			};
+
+			ws.onclose = (ev) => {
+				const reason = ev.reason || (ev.code !== 1000 ? `Connection closed (code ${ev.code})` : undefined);
+				if (!settled) {
+					fail(new Error(reason ?? `Connection closed while connecting to ${displayUrl}`));
+					return;
+				}
+				if (this._ws === ws) {
+					this._ws = undefined;
+				}
+				this.rejectAllPending(new Error(reason ? `Hermes gateway disconnected: ${reason}` : 'Hermes gateway disconnected'));
 				this._onDidClose.fire(reason);
 			};
 
@@ -100,19 +147,29 @@ export class HermesGatewayClient extends Disposable {
 	}
 
 	disconnect(): void {
+		this._connectGeneration++;
+		const abortConnecting = this._abortConnecting;
+		this._abortConnecting = undefined;
+		abortConnecting?.(new Error('Connecting to Hermes gateway was replaced by a newer connection or cancelled'));
 		if (this._ws) {
 			const ws = this._ws;
 			this._ws = undefined;
+			ws.onopen = null;
 			ws.onclose = null;
 			ws.onerror = null;
 			ws.onmessage = null;
 			ws.close(1000, 'Client disconnected');
 		}
-		this.rejectAllPending(new Error('Disconnected from Hermes gateway'));
+		this.rejectAllPending(new Error('Hermes gateway disconnected'));
 	}
 
-	async request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-		if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+	/**
+	 * Sends a JSON-RPC request. It fails when the gateway does not answer within `timeoutMs`, or
+	 * when the connection closes first.
+	 */
+	async request<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = GATEWAY_REQUEST_TIMEOUT_MS): Promise<T> {
+		const ws = this._ws;
+		if (!ws || ws.readyState !== WebSocket.OPEN) {
 			throw new Error('Not connected to Hermes gateway');
 		}
 
@@ -120,11 +177,28 @@ export class HermesGatewayClient extends Disposable {
 		const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params });
 
 		return new Promise<T>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				if (this._pending.delete(id)) {
+					reject(new Error(`Hermes gateway did not answer '${method}' within ${Math.round(timeoutMs / 1000)} seconds`));
+				}
+			}, timeoutMs);
 			this._pending.set(id, {
-				resolve: resolve as (result: unknown) => void,
-				reject,
+				resolve: result => {
+					clearTimeout(timer);
+					resolve(result as T);
+				},
+				reject: error => {
+					clearTimeout(timer);
+					reject(error);
+				},
 			});
-			this._ws!.send(frame);
+			try {
+				ws.send(frame);
+			} catch (err) {
+				this._pending.delete(id);
+				clearTimeout(timer);
+				reject(err instanceof Error ? err : new Error(String(err)));
+			}
 		});
 	}
 
@@ -138,7 +212,7 @@ export class HermesGatewayClient extends Disposable {
 				return undefined;
 			}
 			const httpProtocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
-			const resp = await fetch(`${httpProtocol}//${parsed.host}/`);
+			const resp = await fetch(`${httpProtocol}//${parsed.host}/`, { signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS) });
 			if (!resp.ok) {
 				return undefined;
 			}

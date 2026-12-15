@@ -186,7 +186,16 @@ jobs:
           cp "$ENGINE_BIN" "$APP_PATH/Contents/Resources/bin/hermes-engine"
           chmod +x "$APP_PATH/Contents/Resources/bin/hermes-engine"
           rm -rf /tmp/hermes-engine-dl
-          hdiutil create -volname "Hermes IDE" -srcfolder "$APP_PATH" -ov -format UDZO "release-artifacts/Hermes-IDE-darwin-${{ matrix.arch }}.dmg"
+          # hdiutil fails now and then with "Resource busy" on hosted runners, so retry it
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "Hermes IDE" -srcfolder "$APP_PATH" -ov -format UDZO "release-artifacts/Hermes-IDE-darwin-${{ matrix.arch }}.dmg"; then
+              break
+            fi
+            if [ "$attempt" = 5 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
           ditto -c -k --keepParent "$APP_PATH" "release-artifacts/Hermes-IDE-darwin-${{ matrix.arch }}.zip"
 
       - name: Upload macOS artifacts

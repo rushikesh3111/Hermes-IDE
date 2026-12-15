@@ -65,7 +65,8 @@ export class HermesFileReviewWidget extends Disposable {
 
 		const sessionResource = this.getSessionResource?.();
 		const pendingFiles = this.activityService.getPendingFileChanges(undefined, sessionResource);
-		const activeTask = this.activityService.getActiveTask();
+		// Only this chat's own task can be stopped from here
+		const activeTask = sessionResource ? this.activityService.getActiveTask(sessionResource) : undefined;
 		const shouldShow = pendingFiles.length > 0;
 
 		this.domNode.style.display = shouldShow ? 'flex' : 'none';
@@ -128,6 +129,7 @@ export class HermesFileReviewWidget extends Disposable {
 		}));
 
 		if (activeTask) {
+			const taskId = activeTask.id;
 			const stopBtn = dom.append(headerRight, dom.$('button')) as HTMLButtonElement;
 			stopBtn.type = 'button';
 			stopBtn.textContent = localize('hermes.stopTaskBtn', "Stop");
@@ -139,7 +141,7 @@ export class HermesFileReviewWidget extends Disposable {
 			stopBtn.style.background = 'rgba(248,81,73,0.16)';
 			stopBtn.style.color = 'var(--vscode-errorForeground, #f14c4c)';
 			this._renderStore.add(dom.addDisposableListener(stopBtn, dom.EventType.CLICK, () => {
-				this.activityService.cancelActiveTask();
+				this.activityService.cancelTask(taskId);
 			}));
 		}
 

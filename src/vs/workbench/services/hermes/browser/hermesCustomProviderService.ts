@@ -3,10 +3,12 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { Sequencer } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableMap, IDisposable } from '../../../../base/common/lifecycle.js';
+import { localize } from '../../../../nls.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import {
 	HermesCustomProviderType,
@@ -141,7 +143,7 @@ class CustomVendorLanguageModelProvider extends Disposable implements ILanguageM
 			return [];
 		}
 		const preferred = this.getPreferredModel();
-		return provider.models.map((m, idx) => {
+		return provider.models.map(m => {
 			const identifier = `${this.vendorId}/${m.id}`;
 			const isDefault = preferred ? preferred === identifier : false;
 			return {
@@ -157,7 +159,7 @@ class CustomVendorLanguageModelProvider extends Disposable implements ILanguageM
 					maxOutputTokens: 8192,
 					maxContextWindowTokens: m.contextLength,
 					isUserSelectable: true,
-					isDefaultForLocation: isDefault ? { [ChatAgentLocation.Chat]: true } : (idx === 0 && !preferred ? undefined : undefined),
+					isDefaultForLocation: isDefault ? { [ChatAgentLocation.Chat]: true } : {},
 					detail: `${provider.name}${m.isFree ? ' · Free' : ''}`,
 					multiplierNumeric: m.isFree ? 0 : undefined,
 					capabilities: {
@@ -184,6 +186,16 @@ class CustomVendorLanguageModelProvider extends Disposable implements ILanguageM
 		const bridgeModelId = `custom/${provider.id}/${cleanModel}`;
 		return this._delegate.sendChatRequest(bridgeModelId, messages, from, options, token);
 	}
+
+	/**
+	 * Estimates the token count of a message (about four characters per token).
+	 */
+	async provideTokenCount(_modelId: string, message: string | IChatMessage, _token: CancellationToken): Promise<number> {
+		const text = typeof message === 'string'
+			? message
+			: message.content.map(part => part.type === 'text' ? part.value : '').join('');
+		return Math.ceil(text.length / 4);
+	}
 }
 
 export class HermesCustomProviderService extends Disposable implements IHermesCustomProviderService {
@@ -196,6 +208,7 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 	private readonly _registrations = this._register(new DisposableMap<string, IDisposable & { provider: CustomVendorLanguageModelProvider; vendorId: string }>());
 	private _preferredDefaultModel: string | undefined;
 	private readonly bridgeService: IHermesBridgeService | undefined;
+	private readonly _syncSequencer = new Sequencer();
 
 	constructor(
 		@IStorageService private readonly storageService: IStorageService,
@@ -203,24 +216,45 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 		@ILanguageModelsService private readonly languageModelsService: ILanguageModelsService,
 		@ILogService private readonly logService: ILogService,
 		@IAuthenticationService private readonly authenticationService: IAuthenticationService,
-		@IInstantiationService instantiationService?: IInstantiationService,
-		overrideBridgeService?: IHermesBridgeService,
+		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super();
-		if (overrideBridgeService) {
-			this.bridgeService = overrideBridgeService;
-		} else if (instantiationService) {
-			try {
-				this.bridgeService = instantiationService.invokeFunction(a => a.get(IHermesBridgeService));
-			} catch {
-				this.bridgeService = undefined;
-			}
+		// The bridge service only exists in the desktop app
+		try {
+			this.bridgeService = instantiationService.invokeFunction(a => a.get(IHermesBridgeService));
+		} catch {
+			this.bridgeService = undefined;
 		}
 		this.loadFromStorage();
-		void this.syncAllToBridgeAndLanguageModels();
+
+		// Providers are machine specific because their API keys live in machine-local secret
+		// storage. Re-store values written by older versions (target USER) so that Settings
+		// Sync stops copying them to other machines. Scope and key are unchanged.
+		if (this._providers.length > 0) {
+			this.saveToStorage();
+		}
+		if (this._preferredDefaultModel) {
+			this.storageService.store(DEFAULT_MODEL_STORAGE_KEY, this._preferredDefaultModel, StorageScope.PROFILE, StorageTarget.MACHINE);
+		}
+
+		// Another window (or a profile switch) changed the providers: reload them. Our own
+		// writes are not `external`, so they do not trigger a reload.
+		this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, PROVIDERS_STORAGE_KEY, this._store)(e => {
+			if (e.external) {
+				void this.reloadFromStorage();
+			}
+		}));
+		this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, DEFAULT_MODEL_STORAGE_KEY, this._store)(e => {
+			if (e.external) {
+				void this.reloadFromStorage();
+			}
+		}));
+
+		void this.syncAllToBridgeAndLanguageModels(true);
 	}
 
 	private loadFromStorage(): void {
+		this._providers = [];
 		try {
 			this._preferredDefaultModel = this.storageService.get(DEFAULT_MODEL_STORAGE_KEY, StorageScope.PROFILE) || undefined;
 			const raw = this.storageService.get(PROVIDERS_STORAGE_KEY, StorageScope.PROFILE);
@@ -237,7 +271,23 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 	}
 
 	private saveToStorage(): void {
-		this.storageService.store(PROVIDERS_STORAGE_KEY, JSON.stringify(this._providers), StorageScope.PROFILE, StorageTarget.USER);
+		this.storageService.store(PROVIDERS_STORAGE_KEY, JSON.stringify(this._providers), StorageScope.PROFILE, StorageTarget.MACHINE);
+	}
+
+	/**
+	 * Replaces the in-memory providers with the stored ones after another window changed them,
+	 * so that a later save from this window does not overwrite that window's changes.
+	 */
+	private async reloadFromStorage(): Promise<void> {
+		const previous = this._providers;
+		this.loadFromStorage();
+		for (const p of previous) {
+			if (!this._providers.some(current => current.id === p.id)) {
+				this.unregisterLanguageModels(p);
+			}
+		}
+		await this.syncAllToBridgeAndLanguageModels();
+		this._onDidChangeProviders.fire();
 	}
 
 	getProviders(): readonly IStoredCustomProvider[] {
@@ -251,7 +301,7 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 	setPreferredDefaultModel(fullModelIdentifier: string | undefined): void {
 		this._preferredDefaultModel = fullModelIdentifier;
 		if (fullModelIdentifier) {
-			this.storageService.store(DEFAULT_MODEL_STORAGE_KEY, fullModelIdentifier, StorageScope.PROFILE, StorageTarget.USER);
+			this.storageService.store(DEFAULT_MODEL_STORAGE_KEY, fullModelIdentifier, StorageScope.PROFILE, StorageTarget.MACHINE);
 		} else {
 			this.storageService.remove(DEFAULT_MODEL_STORAGE_KEY, StorageScope.PROFILE);
 		}
@@ -325,18 +375,55 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 		};
 	}
 
-	private async syncAllToBridgeAndLanguageModels(): Promise<void> {
-		const configs: IHermesCustomProviderConfig[] = [];
-		for (const p of this._providers) {
-			const key = p.hasApiKey ? (await this.secretStorageService.get(`${SECRET_PREFIX}${p.id}`)) || undefined : undefined;
-			configs.push(this.toBridgeConfig(p, key));
-			this.syncLanguageModelRegistration(p);
-		}
-		if (this.bridgeService) {
-			await this.bridgeService.syncCustomProviders(configs).catch(err => {
-				this.logService.warn('[hermes-custom-providers] Failed to sync providers to bridge:', err);
-			});
-		}
+	/**
+	 * Pushes the current providers to the bridge and the Chat model picker. Runs are queued so
+	 * that the last run always reflects the latest provider list.
+	 *
+	 * @param disconnectProvidersWithoutApiKey mark providers whose API key is missing from secret
+	 * storage (for example a provider list copied from another machine) as disconnected.
+	 */
+	private syncAllToBridgeAndLanguageModels(disconnectProvidersWithoutApiKey = false): Promise<void> {
+		return this._syncSequencer.queue(async () => {
+			const configs: IHermesCustomProviderConfig[] = [];
+			let changed = false;
+			for (const p of this._providers) {
+				const key = p.hasApiKey ? (await this.secretStorageService.get(`${SECRET_PREFIX}${p.id}`)) || undefined : undefined;
+				if (disconnectProvidersWithoutApiKey && p.hasApiKey && !key && p.connected) {
+					p.connected = false;
+					p.status = 'disconnected';
+					p.lastError = localize('hermes.customProviderMissingApiKey', "The API key for this provider was not found on this machine. Edit the provider and enter the API key to reconnect.");
+					changed = true;
+				}
+				configs.push(this.toBridgeConfig(p, key));
+				// Skip providers replaced or removed while awaiting secrets, a queued run handles the new list
+				if (this._providers.includes(p)) {
+					this.syncLanguageModelRegistration(p);
+				}
+			}
+			if (changed) {
+				this.saveToStorage();
+			}
+			if (this.bridgeService) {
+				await this.bridgeService.syncCustomProviders(configs).catch(err => {
+					this.logService.warn('[hermes-custom-providers] Failed to sync providers to bridge:', err);
+				});
+			}
+			if (changed) {
+				this._onDidChangeProviders.fire();
+			}
+		});
+	}
+
+	private unregisterLanguageModels(provider: IStoredCustomProvider): void {
+		this._registrations.deleteAndDispose(provider.id);
+		this.languageModelsService.deltaLanguageModelChatProviderDescriptors([], [{
+			vendor: `hermes-custom-${provider.id}`,
+			displayName: provider.name,
+			configuration: undefined,
+			managementCommand: undefined,
+			when: undefined,
+			icon: Codicon.plug,
+		}]);
 	}
 
 	private syncLanguageModelRegistration(provider: IStoredCustomProvider): void {
@@ -346,13 +433,7 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 
 		if (!active) {
 			if (existing) {
-				this._registrations.deleteAndDispose(provider.id);
-				this.languageModelsService.deltaLanguageModelChatProviderDescriptors([], [{
-					vendor: vendorId,
-					displayName: provider.name,
-					isDefault: false,
-					icon: Codicon.plug,
-				}]);
+				this.unregisterLanguageModels(provider);
 			}
 			return;
 		}
@@ -369,7 +450,9 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 		this.languageModelsService.deltaLanguageModelChatProviderDescriptors([{
 			vendor: vendorId,
 			displayName: provider.name,
-			isDefault: false,
+			configuration: undefined,
+			managementCommand: undefined,
+			when: undefined,
 			icon: Codicon.plug,
 		}], []);
 
@@ -457,25 +540,33 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 
 	async refreshProviderModels(id: string): Promise<readonly IHermesBridgeModel[]> {
 		const provider = this._providers.find(p => p.id === id);
-		if (!provider || !this.bridgeService) {
+		// Refreshing never connects a provider: only connectProvider tests it and syncs the bridge.
+		if (!provider || !provider.connected || !this.bridgeService) {
 			return [];
 		}
 		const apiKey = provider.hasApiKey ? (await this.secretStorageService.get(`${SECRET_PREFIX}${id}`)) || undefined : undefined;
 		try {
 			const models = await this.bridgeService.discoverCustomProviderModels(this.toBridgeConfig(provider, apiKey));
-			provider.models = [...models];
-			provider.status = 'connected';
-			provider.connected = true;
-			provider.lastError = undefined;
+			// The provider may have been disconnected, removed or reloaded while discovering
+			const current = this._providers.find(p => p.id === id);
+			if (!current?.connected) {
+				return models;
+			}
+			current.models = [...models];
+			current.status = 'connected';
+			current.lastError = undefined;
 			this.saveToStorage();
-			this.syncLanguageModelRegistration(provider);
+			this.syncLanguageModelRegistration(current);
 			this._onDidChangeProviders.fire();
 			return models;
 		} catch (err) {
-			provider.status = 'error';
-			provider.lastError = err instanceof Error ? err.message : String(err);
-			this.saveToStorage();
-			this._onDidChangeProviders.fire();
+			const current = this._providers.find(p => p.id === id);
+			if (current) {
+				current.status = 'error';
+				current.lastError = err instanceof Error ? err.message : String(err);
+				this.saveToStorage();
+				this._onDidChangeProviders.fire();
+			}
 			throw err;
 		}
 	}
@@ -497,11 +588,9 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 		if (!provider) {
 			return;
 		}
+		// Enabling keeps the connection state: a disconnected provider stays disconnected until
+		// it is reconnected (and tested) through connectProvider.
 		provider.enabled = enabled;
-		if (enabled && !provider.connected) {
-			provider.connected = true;
-			provider.status = 'connected';
-		}
 		this.saveToStorage();
 		await this.syncAllToBridgeAndLanguageModels();
 		this._onDidChangeProviders.fire();
@@ -513,18 +602,13 @@ export class HermesCustomProviderService extends Disposable implements IHermesCu
 			return;
 		}
 		const [removed] = this._providers.splice(idx, 1);
+		// Save before awaiting so that a reload triggered by another window cannot bring it back
+		this.saveToStorage();
 		if (this._preferredDefaultModel?.startsWith(`hermes-custom-${removed.id}/`)) {
 			this.setPreferredDefaultModel(undefined);
 		}
+		this.unregisterLanguageModels(removed);
 		await this.secretStorageService.delete(`${SECRET_PREFIX}${id}`);
-		this._registrations.deleteAndDispose(id);
-		this.languageModelsService.deltaLanguageModelChatProviderDescriptors([], [{
-			vendor: `hermes-custom-${removed.id}`,
-			displayName: removed.name,
-			isDefault: false,
-			icon: Codicon.plug,
-		}]);
-		this.saveToStorage();
 		await this.syncAllToBridgeAndLanguageModels();
 		this._onDidChangeProviders.fire();
 	}

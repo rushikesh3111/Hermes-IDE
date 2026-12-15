@@ -6,6 +6,7 @@
 import * as dom from '../../../../base/browser/dom.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
@@ -139,8 +140,8 @@ export class HermesPluginsViewPane extends ViewPane {
 
 	override setVisible(visible: boolean): void {
 		super.setVisible(visible);
-		if (visible && this.ecosystemService.isConnected && this.ecosystemService.plugins.length === 0 && !this.ecosystemService.pluginsLoading) {
-			this.ecosystemService.refreshPlugins(false).catch(() => undefined);
+		if (visible && this.ecosystemService.isConnected) {
+			this.ecosystemService.refreshPlugins(false).catch(() => undefined); // refetches only once the cached list has expired
 		}
 	}
 
@@ -278,7 +279,8 @@ export class HermesPluginsViewPane extends ViewPane {
 		};
 
 		const mkBtn = (label: string, primary: boolean, onClick: () => void) => {
-			const b = dom.append(actions, dom.$('button', { type: 'button', disabled: isBusy })) as HTMLButtonElement;
+			const b = dom.append(actions, dom.$('button', { type: 'button' })) as HTMLButtonElement;
+			b.disabled = isBusy; // a `disabled` attribute disables the button whatever its value
 			b.textContent = isBusy ? '...' : label;
 			b.style.cssText = `padding:2px 8px;border-radius:3px;border:none;cursor:${isBusy ? 'wait' : 'pointer'};font-size:11px;background:${primary ? 'var(--vscode-button-background)' : 'var(--vscode-button-secondaryBackground)'};color:${primary ? 'var(--vscode-button-foreground)' : 'var(--vscode-button-secondaryForeground)'};`;
 			b.addEventListener('click', onClick);
@@ -334,13 +336,15 @@ export class HermesPluginsViewPane extends ViewPane {
 				p.style.cssText = 'word-break:break-all;';
 				p.textContent = `Path: ${plugin.path}`;
 			}
-			if (plugin.docsUrl) {
-				const link = dom.append(det, dom.$('a', { href: plugin.docsUrl })) as HTMLAnchorElement;
+			// Catalog data is not trusted: only web links are opened
+			const docsUri = plugin.docsUrl ? URI.parse(plugin.docsUrl) : undefined;
+			if (docsUri && (docsUri.scheme === Schemas.http || docsUri.scheme === Schemas.https)) {
+				const link = dom.append(det, dom.$('a', { href: docsUri.toString(true) })) as HTMLAnchorElement;
 				link.style.cssText = 'color:var(--vscode-textLink-foreground);cursor:pointer;';
 				link.textContent = 'Documentation ↗';
 				link.addEventListener('click', e => {
 					e.preventDefault();
-					this.openerService.open(URI.parse(plugin.docsUrl!)).catch(() => undefined);
+					this.openerService.open(docsUri).catch(() => undefined);
 				});
 			}
 		}

@@ -158,7 +158,8 @@ export interface IHermesActivityService {
 	readonly onDidChangeActivity: Event<void>;
 
 	getTasks(sessionResource?: string): readonly IHermesActivityTask[];
-	getActiveTask(): IHermesActivityTask | undefined;
+	/** The newest running task, optionally only among the tasks of the given chat session. */
+	getActiveTask(sessionResource?: string): IHermesActivityTask | undefined;
 	getCurrentPhase(): HermesActivityPhase;
 	getPendingChanges(): readonly IHermesPendingChange[];
 
@@ -172,7 +173,8 @@ export interface IHermesActivityService {
 	recordSkillUsage(taskId: string, skillName: string, status: HermesSkillUsageStatus, detail?: string): void;
 	recordSkillCreation(taskId: string, skillName: string, status: HermesSkillCreationStatus, options?: { description?: string; category?: string; path?: string; error?: string }): void;
 	completeTask(taskId: string, status: Exclude<HermesActivityStatus, 'running'>, summary?: string): void;
-	cancelActiveTask(): void;
+	/** Stops the given task if it is still running; does nothing otherwise. */
+	cancelTask(taskId: string): void;
 	clearHistory(): void;
 
 	/**
@@ -296,8 +298,8 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		return sessionResource ? this._tasks.filter(t => t.sessionResource === sessionResource) : this._tasks;
 	}
 
-	getActiveTask(): IHermesActivityTask | undefined {
-		return this._tasks.find(t => t.status === 'running');
+	getActiveTask(sessionResource?: string): IHermesActivityTask | undefined {
+		return this._tasks.find(t => t.status === 'running' && (!sessionResource || t.sessionResource === sessionResource));
 	}
 
 	getCurrentPhase(): HermesActivityPhase {
@@ -497,14 +499,19 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		}
 	}
 
-	cancelActiveTask(): void {
-		const active = this.getActiveTask();
-		if (!active) {
+	cancelTask(taskId: string): void {
+		const task = this._tasks.find(t => t.id === taskId);
+		if (!task || task.status !== 'running') {
 			return;
 		}
-		const cb = this._cancelCallbacks.get(active.id);
-		cb?.();
-		this.completeTask(active.id, 'cancelled', 'Stopped by user');
+		// Removed before it runs, so that the callback runs at most once
+		const cb = this._cancelCallbacks.get(taskId);
+		this._cancelCallbacks.delete(taskId);
+		try {
+			cb?.();
+		} finally {
+			this.completeTask(taskId, 'cancelled', 'Stopped by user');
+		}
 	}
 
 	private normalizePath(filePath: string): string {
