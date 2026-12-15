@@ -204,7 +204,7 @@ export class HermesActivityViewPane extends ViewPane {
 
 		const heading = dom.append(headerRow, dom.$('span'));
 		heading.textContent = pendingCount > 0
-			? localize('hermesReviewPending', "Proposed Changes ({0} awaiting approval)", pendingCount)
+			? localize('hermesReviewPending', "File Changes ({0} awaiting review)", pendingCount)
 			: localize('hermesReviewDone', "Reviewed Changes ({0})", changes.length);
 		heading.style.fontWeight = '600';
 
@@ -220,7 +220,7 @@ export class HermesActivityViewPane extends ViewPane {
 
 			const rejectAll = this.makeButton(bulkBtns, localize('hermesRejectAll', "✕ Reject All"), 'reject');
 			this._register(dom.addDisposableListener(rejectAll, dom.EventType.CLICK, () => {
-				this.activityService.rejectAllPending();
+				void this.activityService.rejectAllPending();
 			}));
 		}
 
@@ -295,7 +295,7 @@ export class HermesActivityViewPane extends ViewPane {
 					this.editorService.openEditor({
 						original: { resource: buildStagedDiffUri(change.id, 'original', change.filePath) },
 						modified: { resource: buildStagedDiffUri(change.id, 'modified', change.renameTo || change.filePath) },
-						label: `${displayPath} (Staged Diff)`,
+						label: localize('hermesChangeDiffLabel', "{0} (Hermes Change)", displayPath),
 					}).catch(() => undefined);
 				} else {
 					this.openWorkspaceFile(change.renameTo || change.filePath);
@@ -324,7 +324,7 @@ export class HermesActivityViewPane extends ViewPane {
 				this.editorService.openEditor({
 					original: { resource: buildStagedDiffUri(change.id, 'original', change.filePath) },
 					modified: { resource: buildStagedDiffUri(change.id, 'modified', change.renameTo || change.filePath) },
-					label: `${change.filePath} (Staged Diff)`,
+					label: localize('hermesChangeDiffLabel', "{0} (Hermes Change)", change.renameTo || change.filePath),
 				}).catch(() => undefined);
 			}));
 		}
@@ -344,21 +344,25 @@ export class HermesActivityViewPane extends ViewPane {
 		if (change.status === 'pending') {
 			const approveLabel = change.operation === 'command'
 				? localize('hermesApproveRun', "✓ Approve & Run")
-				: localize('hermesApprove', "✓ Approve");
+				: change.appliedToDisk
+					? localize('hermesKeep', "✓ Keep")
+					: localize('hermesApprove', "✓ Approve");
 			const approveBtn = this.makeButton(right, approveLabel, 'approve');
 			this._register(dom.addDisposableListener(approveBtn, dom.EventType.CLICK, () => {
 				this.activityService.approveChange(change.id).catch(() => undefined);
 			}));
 
-			const rejectBtn = this.makeButton(right, localize('hermesReject', "✕ Reject"), 'reject');
+			const rejectBtn = this.makeButton(right, change.appliedToDisk ? localize('hermesRevert', "✕ Revert") : localize('hermesReject', "✕ Reject"), 'reject');
 			this._register(dom.addDisposableListener(rejectBtn, dom.EventType.CLICK, () => {
-				this.activityService.rejectChange(change.id);
+				void this.activityService.rejectChange(change.id);
 			}));
 		} else {
 			const statusBadge = dom.append(right, dom.$('span'));
 			statusBadge.textContent = change.status === 'approved'
-				? (change.operation === 'command' ? '✓ Executed' : '✓ Approved & Applied')
-				: '✕ Rejected';
+				? (change.operation === 'command'
+					? localize('hermesExecuted', "✓ Executed")
+					: change.appliedToDisk ? localize('hermesKept', "✓ Kept") : localize('hermesApplied', "✓ Approved & Applied"))
+				: (change.appliedToDisk ? localize('hermesReverted', "✕ Reverted") : localize('hermesRejected', "✕ Rejected"));
 			statusBadge.style.fontWeight = '600';
 			statusBadge.style.fontSize = '11px';
 			statusBadge.style.color = change.status === 'approved' ? '#73c991' : '#f14c4c';

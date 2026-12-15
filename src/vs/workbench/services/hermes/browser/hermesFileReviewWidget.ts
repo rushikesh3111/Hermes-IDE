@@ -99,6 +99,7 @@ export class HermesFileReviewWidget extends Disposable {
 		const titleSpan = dom.append(titleLeft, dom.$('span'));
 		titleSpan.textContent = localize('hermes.filesWithChangesTitle', "Files with changes");
 		titleSpan.style.fontWeight = '600';
+		titleLeft.title = localize('hermes.filesWithChangesTooltip', "Hermes saved these changes in the workspace. Accept keeps a change, Reject reverts it.");
 
 		this._renderStore.add(dom.addDisposableListener(titleLeft, dom.EventType.CLICK, () => {
 			this._collapsed = !this._collapsed;
@@ -204,11 +205,13 @@ export class HermesFileReviewWidget extends Disposable {
 		}));
 
 		const rejectAllBtn = this.makeButton(footerBtns, localize('hermes.rejectAllBtn', "Reject All"), 'secondary');
+		rejectAllBtn.title = localize('hermes.rejectAllTooltip', "Revert all listed changes");
 		this._renderStore.add(dom.addDisposableListener(rejectAllBtn, dom.EventType.CLICK, () => {
-			this.activityService.rejectAllPending(sessionResource);
+			void this.activityService.rejectAllPending(sessionResource);
 		}));
 
 		const acceptAllBtn = this.makeButton(footerBtns, localize('hermes.acceptAllBtn', "Accept All"), 'primary');
+		acceptAllBtn.title = localize('hermes.acceptAllTooltip', "Keep all listed changes");
 		this._renderStore.add(dom.addDisposableListener(acceptAllBtn, dom.EventType.CLICK, () => {
 			this.activityService.approveAllPending(sessionResource).catch(() => undefined);
 		}));
@@ -259,7 +262,7 @@ export class HermesFileReviewWidget extends Disposable {
 			this.editorService.openEditor({
 				original: { resource: buildStagedDiffUri(ch.id, 'original', ch.filePath) },
 				modified: { resource: buildStagedDiffUri(ch.id, 'modified', ch.renameTo || ch.filePath) },
-				label: `${displayPath} (Staged Diff)`,
+				label: localize('hermes.reviewDiffLabel', "{0} (Hermes Change)", displayPath),
 			}).catch(() => undefined);
 		}));
 
@@ -283,7 +286,9 @@ export class HermesFileReviewWidget extends Disposable {
 
 		const acceptBtn = dom.append(right, dom.$('button')) as HTMLButtonElement;
 		acceptBtn.type = 'button';
-		acceptBtn.title = localize('hermes.acceptSingleFile', "Accept {0}", ch.filePath);
+		acceptBtn.title = ch.appliedToDisk
+			? localize('hermes.keepSingleFile', "Keep the change to {0}", ch.renameTo || ch.filePath)
+			: localize('hermes.acceptSingleFile', "Accept {0}", ch.filePath);
 		acceptBtn.classList.add(...ThemeIcon.asClassNameArray(Codicon.check));
 		acceptBtn.style.border = 'none';
 		acceptBtn.style.background = 'transparent';
@@ -296,7 +301,9 @@ export class HermesFileReviewWidget extends Disposable {
 
 		const rejectBtn = dom.append(right, dom.$('button')) as HTMLButtonElement;
 		rejectBtn.type = 'button';
-		rejectBtn.title = localize('hermes.rejectSingleFile', "Reject {0}", ch.filePath);
+		rejectBtn.title = ch.appliedToDisk
+			? localize('hermes.revertSingleFile', "Revert {0} to its original state", ch.filePath)
+			: localize('hermes.rejectSingleFile', "Reject {0}", ch.filePath);
 		rejectBtn.classList.add(...ThemeIcon.asClassNameArray(Codicon.close));
 		rejectBtn.style.border = 'none';
 		rejectBtn.style.background = 'transparent';
@@ -304,7 +311,7 @@ export class HermesFileReviewWidget extends Disposable {
 		rejectBtn.style.cursor = 'pointer';
 		rejectBtn.style.padding = '2px';
 		this._renderStore.add(dom.addDisposableListener(rejectBtn, dom.EventType.CLICK, () => {
-			this.activityService.rejectChange(ch.id);
+			void this.activityService.rejectChange(ch.id);
 		}));
 
 		if (ch.error) {

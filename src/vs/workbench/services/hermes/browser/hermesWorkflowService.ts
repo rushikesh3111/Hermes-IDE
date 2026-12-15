@@ -13,7 +13,7 @@ import { ITextModel } from '../../../../editor/common/model.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { IChatMultiDiffInnerData } from '../../../contrib/chat/common/chatService/chatService.js';
-import { IHermesActivityService, IHermesPendingChange, IHermesPlanStep } from './hermesActivityService.js';
+import { HermesFileChangeOp, IHermesActivityService, IHermesPendingChange, IHermesPlanStep } from './hermesActivityService.js';
 
 export const HERMES_STAGED_SCHEME = 'hermes-staged';
 const PERMISSIONS_STORAGE_KEY = 'hermes.approvedActions.v1';
@@ -36,12 +36,18 @@ export interface IHermesSavedPermission {
 export interface ISerializedStagedChange {
 	readonly id: string;
 	readonly taskId: string;
+	readonly sessionResource?: string;
 	readonly filePath: string;
-	readonly operation: 'create' | 'edit' | 'delete' | 'rename';
+	readonly operation: HermesFileChangeOp;
 	readonly renameTo?: string;
 	readonly originalContent: string;
 	readonly proposedContent: string;
 	readonly createdAt: number;
+	/**
+	 * Whether the change is already on disk. Missing in entries saved by earlier versions, which
+	 * staged changes without writing them.
+	 */
+	readonly appliedToDisk?: boolean;
 }
 
 /**
@@ -116,7 +122,7 @@ export function buildInitialTaskPlan(prompt: string): IHermesPlanStep[] {
 	const shortGoal = prompt.trim().replace(/\s+/g, ' ').slice(0, 72);
 	return [
 		{ id: 'plan-analyze', title: `Analyze request & inspect workspace (${shortGoal}${prompt.trim().length > 72 ? '...' : ''})`, status: 'in_progress' },
-		{ id: 'plan-implement', title: 'Stage proposed file changes & commands', status: 'pending' },
+		{ id: 'plan-implement', title: 'Apply file changes & run commands', status: 'pending' },
 		{ id: 'plan-verify', title: 'Verify changes & summarize results', status: 'pending' },
 	];
 }
@@ -153,8 +159,8 @@ export function parseStagedDiffUri(uri: URI): { changeId: string; side: 'origina
 export function buildMultiDiffInnerData(changes: readonly IHermesPendingChange[], rootUri: URI | undefined): IChatMultiDiffInnerData {
 	return {
 		title: changes.length === 1
-			? `1 Staged File Change (${changes[0].filePath})`
-			: `${changes.length} Staged File Changes`,
+			? `1 File Change (${changes[0].filePath})`
+			: `${changes.length} File Changes`,
 		resources: changes.map(ch => ({
 			originalUri: buildStagedDiffUri(ch.id, 'original', ch.filePath),
 			modifiedUri: buildStagedDiffUri(ch.id, 'modified', ch.renameTo || ch.filePath),
@@ -282,8 +288,8 @@ export class HermesPermissionManager extends Disposable {
 }
 
 /**
- * Provides virtual text models for `hermes-staged:` URIs so VS Code's native
- * Diff Editor and MultiDiffEditor can display staged file changes before disk approval.
+ * Provides virtual text models for `hermes-staged:` URIs so VS Code's native Diff Editor and
+ * MultiDiffEditor can show the original and changed content of the changes Hermes tracks for review.
  */
 export class HermesStagedContentProvider extends Disposable implements ITextModelContentProvider {
 	constructor(
@@ -321,13 +327,19 @@ export function saveStagedChangesToStorage(storageService: IStorageService, acti
 	const pending = activityService.getPendingFileChanges().map<ISerializedStagedChange>(c => ({
 		id: c.id,
 		taskId: c.taskId,
+		sessionResource: c.sessionResource,
 		filePath: c.filePath,
-		operation: c.operation as 'create' | 'edit' | 'delete' | 'rename',
+		operation: c.operation as HermesFileChangeOp,
 		renameTo: c.renameTo,
 		originalContent: c.originalContent,
 		proposedContent: c.proposedContent,
 		createdAt: c.createdAt,
+		appliedToDisk: c.appliedToDisk,
 	}));
+	if (pending.length === 0) {
+		storageService.remove(STAGED_CHANGES_STORAGE_KEY, StorageScope.WORKSPACE);
+		return;
+	}
 	storageService.store(STAGED_CHANGES_STORAGE_KEY, JSON.stringify(pending), StorageScope.WORKSPACE, StorageTarget.MACHINE);
 }
 
@@ -337,8 +349,18 @@ export function loadSerializedStagedChanges(storageService: IStorageService): IS
 		if (!raw) {
 			return [];
 		}
-		const parsed = JSON.parse(raw);
-		return Array.isArray(parsed) ? parsed as ISerializedStagedChange[] : [];
+		const parsed: unknown = JSON.parse(raw);
+		if (!Array.isArray(parsed)) {
+			return [];
+		}
+		return parsed.filter((item): item is ISerializedStagedChange =>
+			!!item
+			&& typeof item.id === 'string'
+			&& typeof item.filePath === 'string'
+			&& typeof item.originalContent === 'string'
+			&& typeof item.proposedContent === 'string'
+			&& (item.operation === 'create' || item.operation === 'edit' || item.operation === 'delete' || item.operation === 'rename')
+		);
 	} catch {
 		return [];
 	}

@@ -7,15 +7,40 @@ import { exec, execFile } from 'child_process';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { generateUuid } from '../../../base/common/uuid.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { ILogService } from '../../log/common/log.js';
-import { HermesModelEngine, HermesWorkspaceSnapshot, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesCapturedWorkspaceChange, IHermesCommandResult, IHermesCustomProviderConfig, IHermesCustomProviderTestResult, IHermesGatewayEventMsg, IHermesGatewayRequestCancel, IHermesGatewayServerRequest, IHermesHttpResponse, IHermesSafePathResult, IHermesSkillDeleteResult, IHermesStagedCommandFile } from '../common/hermesBridge.js';
+import { HermesModelEngine, IHermesBridgeConfig, IHermesBridgeError, IHermesBridgeModel, IHermesBridgeService, IHermesCapturedWorkspaceChange, IHermesCommandResult, IHermesCustomProviderConfig, IHermesCustomProviderTestResult, IHermesGatewayEventMsg, IHermesGatewayRequestCancel, IHermesGatewayServerRequest, IHermesHttpResponse, IHermesSafePathResult, IHermesSkillDeleteResult } from '../common/hermesBridge.js';
 import { IBridgeAdapter } from './adapters/bridgeAdapter.js';
 import { CustomProviderAdapter, discoverModelsForCustomProvider, parseCustomModelId, testCustomProviderConnection } from './adapters/customProviderAdapter.js';
 import { KiloAdapter } from './adapters/kiloAdapter.js';
 import { OpenCodeAdapter } from './adapters/openCodeAdapter.js';
 import { HermesBridgeServer } from './hermesBridgeServer.js';
+
+const COMMAND_TIMEOUT_MS = 180_000;
+const COMMAND_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
+const SNAPSHOT_IGNORED_DIRS = new Set(['node_modules', '.git', 'out', '.build', '.next', 'dist', 'target', '__pycache__', '.venv', 'venv', '.cache']);
+const SNAPSHOT_MAX_FILES = 3000;
+const SNAPSHOT_MAX_DEPTH = 10;
+const SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SNAPSHOT_MAX_TOTAL_BYTES = 96 * 1024 * 1024;
+const SNAPSHOT_MAX_COUNT = 12;
+const SNAPSHOT_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+interface IWorkspaceSnapshotFile {
+	readonly mtimeMs: number;
+	readonly size: number;
+	/** Text content, or `undefined` for binary files and files over the size budget. */
+	readonly content: string | undefined;
+}
+
+interface IWorkspaceSnapshot {
+	readonly root: string;
+	readonly files: Map<string, IWorkspaceSnapshotFile>;
+	readonly createdAt: number;
+}
 
 export class HermesBridgeMainService extends Disposable implements IHermesBridgeService {
 	readonly _serviceBrand: undefined;
@@ -60,6 +85,7 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 	private _gwCookieHeader: string | undefined;
 	private _gwBearerToken: string | undefined;
 	private _localHermesGatewayTokens: string[] = [];
+	private readonly _workspaceSnapshots = new Map<string, IWorkspaceSnapshot>();
 
 	private readonly _server: HermesBridgeServer;
 
@@ -580,182 +606,164 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 		return new Promise<IHermesCommandResult>((resolve) => {
 			exec(command, {
 				cwd: cwd || undefined,
-				timeout: 60000,
-				maxBuffer: 2 * 1024 * 1024,
+				timeout: COMMAND_TIMEOUT_MS,
+				maxBuffer: COMMAND_MAX_BUFFER_BYTES,
 				windowsHide: true,
 			}, (error, stdout, stderr) => {
-				const exitCode = error && typeof (error as { code?: unknown }).code === 'number'
-					? (error as { code: number }).code
-					: (error ? 1 : 0);
+				const errorInfo = error as (Error & { code?: unknown; killed?: boolean; signal?: string }) | null;
+				const timedOut = !!errorInfo?.killed && errorInfo.signal === 'SIGTERM';
+				const exitCode = typeof errorInfo?.code === 'number' ? errorInfo.code : (errorInfo ? 1 : 0);
+				let stderrText = String(stderr ?? '');
+				if (timedOut) {
+					stderrText += `${stderrText ? '\n' : ''}Command timed out after ${COMMAND_TIMEOUT_MS / 1000}s and was stopped.`;
+				} else if (errorInfo && !stderrText) {
+					stderrText = errorInfo.message;
+				}
 				resolve({
 					stdout: String(stdout ?? ''),
-					stderr: String(stderr ?? (error && !stderr ? error.message : '')),
+					stderr: stderrText,
 					exitCode,
+					timedOut,
 				});
 			});
 		});
 	}
 
-	async runCommandInStagedOverlay(cwd: string, command: string, stagedFiles: readonly IHermesStagedCommandFile[]): Promise<IHermesCommandResult> {
-		if (!cwd || stagedFiles.length === 0) {
-			return this.runCommand(cwd, command);
-		}
-
-		const symlinkDirs = new Set(['node_modules', '.git', 'out', '.build', '.next', 'target', 'dist', '__pycache__', '.venv', 'venv']);
-		const stagedRoots = new Set<string>();
-		for (const sf of stagedFiles) {
-			const top = sf.filePath.replace(/\\/g, '/').replace(/^\.\//, '').split('/')[0];
-			if (top) {
-				stagedRoots.add(top);
-			}
-			if (sf.renameTo) {
-				const topRename = sf.renameTo.replace(/\\/g, '/').replace(/^\.\//, '').split('/')[0];
-				if (topRename) {
-					stagedRoots.add(topRename);
+	async createWorkspaceSnapshot(cwd: string): Promise<string> {
+		this.pruneWorkspaceSnapshots();
+		const root = await fs.realpath(path.resolve(cwd)).catch(() => path.resolve(cwd));
+		const files = new Map<string, IWorkspaceSnapshotFile>();
+		let budget = SNAPSHOT_MAX_TOTAL_BYTES;
+		await walkWorkspaceFiles(root, async (relPath, fullPath, stat) => {
+			let content: string | undefined;
+			if (stat.size <= SNAPSHOT_MAX_FILE_BYTES && stat.size <= budget) {
+				content = await readTextFile(fullPath);
+				if (content !== undefined) {
+					budget -= stat.size;
 				}
 			}
-		}
-
-		const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'hermes-staged-run-'));
-		try {
-			const entries = await fs.readdir(cwd, { withFileTypes: true });
-			for (const entry of entries) {
-				const srcPath = path.join(cwd, entry.name);
-				const dstPath = path.join(tmpRoot, entry.name);
-				if (entry.isDirectory() && symlinkDirs.has(entry.name) && !stagedRoots.has(entry.name)) {
-					await fs.symlink(srcPath, dstPath, process.platform === 'win32' ? 'junction' : 'dir');
-				} else {
-					await fs.cp(srcPath, dstPath, {
-						recursive: true,
-						filter: (src) => {
-							const base = path.basename(src);
-							return src === srcPath || !symlinkDirs.has(base);
-						},
-					});
-				}
-			}
-
-			for (const sf of stagedFiles) {
-				const safeTarget = await resolveSafeWorkspacePathNode(tmpRoot, sf.filePath);
-				if (sf.operation === 'delete') {
-					await fs.rm(safeTarget.resolvedPath, { recursive: true, force: true });
-				} else if (sf.operation === 'rename' && sf.renameTo) {
-					const safeDest = await resolveSafeWorkspacePathNode(tmpRoot, sf.renameTo);
-					await fs.mkdir(path.dirname(safeDest.resolvedPath), { recursive: true });
-					await fs.rename(safeTarget.resolvedPath, safeDest.resolvedPath);
-				} else {
-					await fs.mkdir(path.dirname(safeTarget.resolvedPath), { recursive: true });
-					await fs.writeFile(safeTarget.resolvedPath, sf.content, 'utf8');
-				}
-			}
-
-			return await this.runCommand(tmpRoot, command);
-		} finally {
-			await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
-		}
+			files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content });
+		});
+		const id = generateUuid();
+		this._workspaceSnapshots.set(id, { root, files, createdAt: Date.now() });
+		return id;
 	}
 
-	async snapshotWorkspaceFiles(cwd: string): Promise<HermesWorkspaceSnapshot> {
-		const snapshot: Record<string, { readonly mtimeMs: number; readonly size: number; readonly content?: string }> = {};
-		if (!cwd) {
-			return snapshot;
-		}
-		const ignored = new Set(['node_modules', '.git', 'out', '.build', '.next', 'dist', 'target', '__pycache__', '.venv', 'venv']);
-		const canonicalRoot = await fs.realpath(path.resolve(cwd)).catch(() => path.resolve(cwd));
-		let count = 0;
-		const maxFiles = 1500;
-		const maxFileBytes = 512 * 1024;
-
-		const walk = async (dir: string, depth: number): Promise<void> => {
-			if (depth > 8 || count >= maxFiles) {
-				return;
-			}
-			const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
-			for (const entry of entries) {
-				if (count >= maxFiles) {
-					break;
-				}
-				if (ignored.has(entry.name)) {
-					continue;
-				}
-				const fullPath = path.join(dir, entry.name);
-				if (entry.isDirectory()) {
-					await walk(fullPath, depth + 1);
-				} else if (entry.isFile()) {
-					const stat = await fs.stat(fullPath).catch(() => undefined);
-					if (!stat || stat.size > maxFileBytes) {
-						continue;
-					}
-					const buf = await fs.readFile(fullPath).catch(() => undefined);
-					if (!buf || buf.includes(0)) {
-						continue; // skip binary files
-					}
-					const rel = path.relative(canonicalRoot, fullPath).replace(/\\/g, '/');
-					snapshot[rel] = {
-						mtimeMs: stat.mtimeMs,
-						size: stat.size,
-						content: buf.toString('utf8'),
-					};
-					count++;
-				}
-			}
-		};
-
-		await walk(canonicalRoot, 0);
-		return snapshot;
-	}
-
-	async captureAndRestoreWorkspaceChanges(
-		cwd: string,
-		baseline: HermesWorkspaceSnapshot,
-		restoreOriginals: boolean
-	): Promise<readonly IHermesCapturedWorkspaceChange[]> {
-		if (!cwd) {
+	async diffWorkspaceSnapshot(snapshotId: string, restoreOriginals: boolean): Promise<readonly IHermesCapturedWorkspaceChange[]> {
+		const snapshot = this._workspaceSnapshots.get(snapshotId);
+		if (!snapshot) {
 			return [];
 		}
-		const current = await this.snapshotWorkspaceFiles(cwd);
-		const canonicalRoot = await fs.realpath(path.resolve(cwd)).catch(() => path.resolve(cwd));
 		const changes: IHermesCapturedWorkspaceChange[] = [];
+		const seen = new Set<string>();
 
-		for (const [relPath, curEntry] of Object.entries(current)) {
-			const baseEntry = baseline[relPath];
-			if (!baseEntry) {
-				const proposed = curEntry.content ?? '';
-				changes.push({ filePath: relPath, operation: 'create', originalContent: '', proposedContent: proposed });
+		await walkWorkspaceFiles(snapshot.root, async (relPath, fullPath, stat) => {
+			seen.add(relPath);
+			const before = snapshot.files.get(relPath);
+			if (before && before.mtimeMs === stat.mtimeMs && before.size === stat.size) {
+				return; // unchanged
+			}
+			if (!before && stat.mtimeMs < snapshot.createdAt - 2000) {
+				return; // existed before the snapshot but was beyond the walk limits; never report it as created
+			}
+			const content = stat.size <= SNAPSHOT_MAX_FILE_BYTES ? await readTextFile(fullPath) : undefined;
+			if (content === undefined) {
+				// Binary or too large to review as text: the file stays as written and is no longer compared
+				snapshot.files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content: undefined });
+				return;
+			}
+			if (!before) {
+				changes.push({ filePath: relPath, operation: 'create', originalContent: '', proposedContent: content });
 				if (restoreOriginals) {
-					const safe = await resolveSafeWorkspacePathNode(canonicalRoot, relPath).catch(() => undefined);
-					if (safe) {
-						await fs.rm(safe.resolvedPath, { force: true }).catch(() => undefined);
-					}
+					await fs.rm(fullPath, { force: true }).catch(() => undefined);
+					return;
 				}
-			} else if (curEntry.content !== baseEntry.content) {
-				const orig = baseEntry.content ?? '';
-				const proposed = curEntry.content ?? '';
-				changes.push({ filePath: relPath, operation: 'edit', originalContent: orig, proposedContent: proposed });
+			} else if (before.content !== undefined && before.content !== content) {
+				changes.push({ filePath: relPath, operation: 'edit', originalContent: before.content, proposedContent: content });
 				if (restoreOriginals) {
-					const safe = await resolveSafeWorkspacePathNode(canonicalRoot, relPath).catch(() => undefined);
-					if (safe) {
-						await fs.writeFile(safe.resolvedPath, orig, 'utf8').catch(() => undefined);
-					}
+					await fs.writeFile(fullPath, before.content, 'utf8').catch(() => undefined);
+					const restored = await fs.stat(fullPath).catch(() => undefined);
+					snapshot.files.set(relPath, { mtimeMs: restored?.mtimeMs ?? stat.mtimeMs, size: restored?.size ?? stat.size, content: before.content });
+					return;
 				}
 			}
-		}
+			snapshot.files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content });
+		});
 
-		for (const [relPath, baseEntry] of Object.entries(baseline)) {
-			if (!current[relPath]) {
-				const orig = baseEntry.content ?? '';
-				changes.push({ filePath: relPath, operation: 'delete', originalContent: orig, proposedContent: '' });
-				if (restoreOriginals) {
-					const safe = await resolveSafeWorkspacePathNode(canonicalRoot, relPath).catch(() => undefined);
-					if (safe) {
-						await fs.mkdir(path.dirname(safe.resolvedPath), { recursive: true }).catch(() => undefined);
-						await fs.writeFile(safe.resolvedPath, orig, 'utf8').catch(() => undefined);
+		for (const [relPath, before] of snapshot.files) {
+			if (seen.has(relPath)) {
+				continue;
+			}
+			const stillMissing = await fs.lstat(path.join(snapshot.root, relPath)).then(() => false, () => true);
+			if (!stillMissing) {
+				continue; // not visited because of the walk limits
+			}
+			if (before.content === undefined) {
+				snapshot.files.delete(relPath);
+				continue;
+			}
+			changes.push({ filePath: relPath, operation: 'delete', originalContent: before.content, proposedContent: '' });
+			if (restoreOriginals) {
+				const safe = await resolveSafeWorkspacePathNode(snapshot.root, relPath).catch(() => undefined);
+				if (safe) {
+					await fs.mkdir(path.dirname(safe.resolvedPath), { recursive: true }).catch(() => undefined);
+					await fs.writeFile(safe.resolvedPath, before.content, 'utf8').catch(() => undefined);
+					const restored = await fs.stat(safe.resolvedPath).catch(() => undefined);
+					if (restored) {
+						snapshot.files.set(relPath, { mtimeMs: restored.mtimeMs, size: restored.size, content: before.content });
 					}
 				}
+			} else {
+				snapshot.files.delete(relPath);
 			}
 		}
-
 		return changes;
+	}
+
+	async refreshWorkspaceSnapshots(cwd: string, relativePaths: readonly string[]): Promise<void> {
+		if (this._workspaceSnapshots.size === 0 || relativePaths.length === 0) {
+			return;
+		}
+		const root = await fs.realpath(path.resolve(cwd)).catch(() => path.resolve(cwd));
+		for (const snapshot of this._workspaceSnapshots.values()) {
+			if (snapshot.root !== root) {
+				continue;
+			}
+			for (const rawPath of relativePaths) {
+				const relPath = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+				const fullPath = path.join(root, relPath);
+				if (!isInsideRoot(root, fullPath)) {
+					continue;
+				}
+				const stat = await fs.stat(fullPath).catch(() => undefined);
+				if (!stat?.isFile()) {
+					snapshot.files.delete(relPath);
+					continue;
+				}
+				const content = stat.size <= SNAPSHOT_MAX_FILE_BYTES ? await readTextFile(fullPath) : undefined;
+				snapshot.files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content });
+			}
+		}
+	}
+
+	async disposeWorkspaceSnapshot(snapshotId: string): Promise<void> {
+		this._workspaceSnapshots.delete(snapshotId);
+	}
+
+	private pruneWorkspaceSnapshots(): void {
+		const now = Date.now();
+		for (const [id, snapshot] of this._workspaceSnapshots) {
+			if (now - snapshot.createdAt > SNAPSHOT_MAX_AGE_MS) {
+				this._workspaceSnapshots.delete(id);
+			}
+		}
+		while (this._workspaceSnapshots.size >= SNAPSHOT_MAX_COUNT) {
+			const oldest = this._workspaceSnapshots.keys().next().value;
+			if (oldest === undefined) {
+				break;
+			}
+			this._workspaceSnapshots.delete(oldest);
+		}
 	}
 
 	private appendQueryParam(rawUrl: string, key: string, value: string): string {
@@ -769,6 +777,49 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 			return rawUrl;
 		}
 	}
+}
+
+/**
+ * Visits the regular files of a workspace (skipping dependency and build folders and symbolic links)
+ * with bounded depth and file count. Paths passed to the visitor are relative and use `/` separators.
+ */
+async function walkWorkspaceFiles(root: string, visit: (relPath: string, fullPath: string, stat: { mtimeMs: number; size: number }) => Promise<void>): Promise<void> {
+	let count = 0;
+	const walk = async (dir: string, depth: number): Promise<void> => {
+		if (depth > SNAPSHOT_MAX_DEPTH || count >= SNAPSHOT_MAX_FILES) {
+			return;
+		}
+		const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+		for (const entry of entries) {
+			if (count >= SNAPSHOT_MAX_FILES) {
+				return;
+			}
+			const fullPath = path.join(dir, entry.name);
+			if (entry.isDirectory()) {
+				if (!SNAPSHOT_IGNORED_DIRS.has(entry.name)) {
+					await walk(fullPath, depth + 1);
+				}
+			} else if (entry.isFile()) {
+				const stat = await fs.stat(fullPath).catch(() => undefined);
+				if (stat) {
+					count++;
+					await visit(path.relative(root, fullPath).replace(/\\/g, '/'), fullPath, stat);
+				}
+			}
+		}
+	};
+	await walk(root, 0);
+}
+
+/**
+ * Reads a file as UTF-8 text, or returns `undefined` for binary or unreadable files.
+ */
+async function readTextFile(fullPath: string): Promise<string | undefined> {
+	const buffer = await fs.readFile(fullPath).catch(() => undefined);
+	if (!buffer || buffer.includes(0)) {
+		return undefined;
+	}
+	return buffer.toString('utf8');
 }
 
 function isInsideRoot(canonicalRoot: string, canonicalCandidate: string): boolean {

@@ -6,12 +6,15 @@
 import * as crypto from 'crypto';
 import * as http from 'http';
 import { Disposable } from '../../../base/common/lifecycle.js';
-import { IHermesBridgeError, IHermesBridgeModel } from '../common/hermesBridge.js';
+import { HERMES_WORKBENCH_CLIENT_HEADER, HERMES_WORKBENCH_CLIENT_VALUE, IHermesBridgeError, IHermesBridgeModel } from '../common/hermesBridge.js';
 import { IBridgeAdapter } from './adapters/bridgeAdapter.js';
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+// Agent conversations carry whole documents in tool calls and tool results, so a long session that
+// writes a large file easily exceeds a few megabytes. The server only listens for authenticated clients.
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 60;
+// An agent loop issues one request per tool step plus auxiliary requests (titles, approvals).
+const RATE_LIMIT_MAX_REQUESTS = 600;
 
 export function isAllowedBridgeOrigin(origin: string | undefined): boolean {
 	if (!origin) {
@@ -138,7 +141,7 @@ export class HermesBridgeServer extends Disposable {
 			res.setHeader('Access-Control-Allow-Origin', origin);
 			res.setHeader('Vary', 'Origin');
 		}
-		res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+		res.setHeader('Access-Control-Allow-Headers', `Content-Type, Authorization, ${HERMES_WORKBENCH_CLIENT_HEADER}`);
 		res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 
 		if (req.method === 'OPTIONS') {
@@ -185,7 +188,7 @@ export class HermesBridgeServer extends Disposable {
 			} catch (err) {
 				const isTooLarge = err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE';
 				res.writeHead(isTooLarge ? 413 : 400, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({ error: { message: isTooLarge ? 'Request body exceeds 2 MB limit' : 'Failed to read request body' } }));
+				res.end(JSON.stringify({ error: { message: isTooLarge ? `Request body exceeds the ${MAX_BODY_BYTES / (1024 * 1024)} MB limit` : 'Failed to read request body' } }));
 				return;
 			}
 			let parsed: Record<string, unknown>;
@@ -202,7 +205,8 @@ export class HermesBridgeServer extends Disposable {
 				res.setHeader('X-Hermes-Model', requestedModel);
 				res.setHeader('X-Hermes-Engine', adapter.engine);
 			}
-			const result = await adapter.forwardChatCompletions(parsed, this.getApiKey(), res, this.onProviderError, { deferErrorResponse: true });
+			const preserveToolTruncationMarkers = req.headers[HERMES_WORKBENCH_CLIENT_HEADER] === HERMES_WORKBENCH_CLIENT_VALUE;
+			const result = await adapter.forwardChatCompletions(parsed, this.getApiKey(), res, this.onProviderError, { deferErrorResponse: true, preserveToolTruncationMarkers });
 
 			if (result && !result.ok && !res.headersSent) {
 				// On transient rate-limit (429), timeout (408), or upstream 5xx (500/502/503/504), fall back to other healthy free models (built-in models only)
@@ -244,7 +248,7 @@ export class HermesBridgeServer extends Disposable {
 							this.getApiKey(),
 							res,
 							this.onProviderError,
-							{ deferErrorResponse: true, maxRetries: 1 }
+							{ deferErrorResponse: true, maxRetries: 1, preserveToolTruncationMarkers }
 						);
 						if (!fbResult || fbResult.ok || res.headersSent) {
 							return;

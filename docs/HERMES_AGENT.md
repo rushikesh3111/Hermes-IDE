@@ -58,6 +58,36 @@ sequenceDiagram
 
 ---
 
+## File Changes and Review
+
+Hermes writes file changes to the workspace as soon as a tool runs, in both Standalone and Connected mode. This lets the agent read and build on its own files (for example, write a long document in several parts) and guarantees the result is on disk even if the chat is interrupted.
+
+What happens next depends on `hermes.executionMode`:
+
+| Mode | Behavior |
+| --- | --- |
+| `review` (default) | Each change is listed under **Files with changes** above the chat input and in the Hermes Activity view. **Accept** keeps the change. **Reject** reverts the file to its original content (a deleted file is restored, a new file is moved to the trash). Reverting is refused if the file was edited after Hermes changed it, so your own edits are never overwritten. |
+| `autoApply` | Changes are saved without review. |
+| `readOnly` | File tools are blocked; changes made by commands or by the connected agent are undone. |
+
+Changes waiting for review survive a restart. Entries saved by older Hermes versions, which staged changes without writing them, are still listed: for those, **Accept** writes the file and **Reject** discards the proposal.
+
+In Connected mode the Hermes Agent runs its own tools. The IDE takes a snapshot of the workspace text files at the start of each turn and compares it after every tool that can write, to list (or, in Read-Only Mode, undo) what changed.
+
+### Built-in workspace tools (Standalone mode)
+
+`list_dir`, `read_file`, `create_file`, `append_file`, `edit_file`, `patch_file`, `delete_file`, `rename_file`, `search_files`, `run_command`.
+
+- Paths are relative to the workspace root. Absolute paths inside the workspace (also through a symbolic link) are accepted; a path like `/docs/notes.md` is taken relative to the workspace root; anything outside the workspace is refused.
+- Long files are written with `create_file` followed by `append_file` calls. If a tool call is cut off by the model output limit, the part that arrived is saved and the model is asked to continue with `append_file`.
+- `edit_file` and `patch_file` replace exact text (no regular expression or `$` pattern semantics), tolerate Windows line endings and line-number prefixes copied from `read_file`, and refuse ambiguous targets unless `replaceAll` is set.
+- `run_command` runs in the real workspace (stopped after 3 minutes); files it changes are tracked like other changes.
+- Common tool and parameter names used by other agents (`write_file`, `file_path`, `old_string`, ...) are accepted.
+
+### Models without native tool calling
+
+The model bridge emulates tool calling for models that cannot use OpenAI function calling (including the default OpenCode engine without an API key): tools are described in the system prompt and calls are written as `<hermes_tool name="...">` blocks with XML style parameters, so file content never needs JSON escaping. The bridge turns those blocks back into regular `tool_calls`. In Standalone mode the IDE does the same for custom providers that do not advertise tool support, and switches automatically when a provider rejects native tools.
+
 ## JSON-RPC 2.0 WebSocket Protocol
 
 Implemented in `HermesBridgeMainService` (`src/vs/platform/hermes/electron-main/hermesBridgeMainService.ts`) and `HermesGatewayClient` (`src/vs/workbench/services/hermes/browser/hermesGatewayClient.ts`):

@@ -44,6 +44,11 @@ export function classifyProviderError(status: number, rawMessage: string): {
 export interface IBridgeForwardOptions {
 	readonly deferErrorResponse?: boolean;
 	readonly maxRetries?: number;
+	/**
+	 * Keep the truncation marker on emulated tool calls whose arguments were cut off by the model output
+	 * limit. Only the Hermes-IDE workbench understands the marker; other clients get plain arguments.
+	 */
+	readonly preserveToolTruncationMarkers?: boolean;
 }
 
 export interface IBridgeAdapter {

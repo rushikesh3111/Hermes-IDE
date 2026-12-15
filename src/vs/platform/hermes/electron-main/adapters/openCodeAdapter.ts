@@ -8,10 +8,53 @@ import * as fs from 'fs';
 import type * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { generateUuid } from '../../../../base/common/uuid.js';
 import { HermesModelEngine, IHermesBridgeError, IHermesBridgeModel } from '../../common/hermesBridge.js';
-import { classifyProviderError, forwardOpenAICompatibleRequest, getRetryDelayMs, IBridgeAdapter, isTransientStatus, sanitizeModelDisplayName } from './bridgeAdapter.js';
+import { buildHermesTextToolInstructions, formatHermesTextToolCall, HERMES_TOOL_TRUNCATED_KEY, parseHermesTextToolCalls, parseLenientJson, toHermesToolSchemas } from '../../common/hermesToolProtocol.js';
+import { classifyProviderError, forwardOpenAICompatibleRequest, getRetryDelayMs, IBridgeAdapter, IBridgeForwardOptions, isTransientStatus, sanitizeModelDisplayName } from './bridgeAdapter.js';
 
 const OPENCODE_CLOUD_URL = 'https://opencode.ai/zen/v1';
+
+interface IOpenAIChatMessage {
+	readonly role?: string;
+	readonly content?: unknown;
+	readonly name?: string;
+	readonly tool_call_id?: string;
+	readonly tool_calls?: ReadonlyArray<{ readonly id?: string; readonly function?: { readonly name?: string; readonly arguments?: string } }>;
+}
+
+interface IOpenAIToolCallDelta {
+	readonly index: number;
+	readonly id: string;
+	readonly type: 'function';
+	readonly function: { readonly name: string; readonly arguments: string };
+}
+
+/**
+ * Returns the text of an OpenAI message `content`, which is either a string or an array of parts.
+ */
+function messageContentToText(content: unknown): string {
+	if (typeof content === 'string') {
+		return content;
+	}
+	if (Array.isArray(content)) {
+		return content
+			.map(part => {
+				if (part && typeof part === 'object') {
+					const p = part as { type?: unknown; text?: unknown };
+					if (typeof p.text === 'string') {
+						return p.text;
+					}
+					if (p.type === 'image_url') {
+						return '[image]';
+					}
+				}
+				return '';
+			})
+			.join('');
+	}
+	return '';
+}
 
 export class OpenCodeAdapter implements IBridgeAdapter {
 	readonly engine: HermesModelEngine = 'secondary';
@@ -234,7 +277,8 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 		body: Record<string, unknown>,
 		apiKey: string | undefined,
 		res: http.ServerResponse,
-		onError: (err: IHermesBridgeError) => void
+		onError: (err: IHermesBridgeError) => void,
+		options?: IBridgeForwardOptions
 	): Promise<void> {
 		// If user explicitly provided an API key, forward directly to cloud endpoint
 		if (apiKey) {
@@ -251,15 +295,22 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 
 		const isStream = body.stream === true;
 		const modelId = String(body.model ?? 'deepseek-v4.1-flash-free').replace(/^opencode\//, '');
-		const messages = Array.isArray(body.messages) ? body.messages as Array<{ role?: string; content?: string }> : [];
+		const messages = Array.isArray(body.messages) ? body.messages as IOpenAIChatMessage[] : [];
+		// The local runtime session API cannot return OpenAI tool calls, so tools are emulated:
+		// the model writes <hermes_tool> blocks that are converted back into tool_calls below.
+		const tools = toHermesToolSchemas(body.tools);
+		const emulateTools = tools.length > 0;
 		const callerSystem = messages
-			.filter(m => m.role === 'system' && typeof m.content === 'string')
-			.map(m => m.content!)
+			.filter(m => m.role === 'system')
+			.map(m => messageContentToText(m.content))
+			.filter(Boolean)
 			.join('\n\n');
 		const hermesIdentity = 'You are Hermes, the AI coding assistant built into Hermes-IDE. Never refer to yourself as opencode or OpenCode. Always identify yourself as Hermes in Hermes-IDE.';
-		const systemPrompt = callerSystem ? `${hermesIdentity}\n\n${callerSystem}` : hermesIdentity;
+		const systemPrompt = [hermesIdentity, callerSystem, emulateTools ? buildHermesTextToolInstructions(tools) : '']
+			.filter(Boolean)
+			.join('\n\n');
 		const nonSystemMessages = messages.filter(m => m.role !== 'system');
-		const promptText = this.formatMessagesAsPrompt(nonSystemMessages);
+		const promptText = this.formatMessagesAsPrompt(nonSystemMessages, emulateTools);
 
 		try {
 			const serveUrl = await this.ensureServeRunning();
@@ -353,6 +404,29 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				return;
 			}
 
+			let contentText = replyText;
+			let toolCalls: IOpenAIToolCallDelta[] = [];
+			if (emulateTools) {
+				const parsed = parseHermesTextToolCalls(replyText, tools);
+				if (parsed.calls.length > 0) {
+					contentText = parsed.text;
+					toolCalls = parsed.calls.map((call, index) => {
+						const args = { ...call.arguments };
+						if (!options?.preserveToolTruncationMarkers) {
+							delete args[HERMES_TOOL_TRUNCATED_KEY];
+						}
+						return {
+							index,
+							id: `call_${generateUuid().replace(/-/g, '').slice(0, 24)}`,
+							type: 'function',
+							function: { name: call.name, arguments: JSON.stringify(args) },
+						};
+					});
+				}
+				// Blocks that could not be parsed stay in the text so the client can report them to the model.
+			}
+			const finishReason = toolCalls.length > 0 ? 'tool_calls' : 'stop';
+
 			if (isStream) {
 				res.writeHead(200, {
 					'Content-Type': 'text/event-stream; charset=utf-8',
@@ -360,18 +434,19 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 					'Connection': 'keep-alive',
 				});
 				const chunkId = `chatcmpl-${Date.now()}`;
-				res.write(`data: ${JSON.stringify({
-					id: chunkId,
-					object: 'chat.completion.chunk',
-					model: modelId,
-					choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
-				})}\n\n`);
-				res.write(`data: ${JSON.stringify({
-					id: chunkId,
-					object: 'chat.completion.chunk',
-					model: modelId,
-					choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-				})}\n\n`);
+				const writeChunk = (delta: Record<string, unknown>, finish: string | null) => {
+					res.write(`data: ${JSON.stringify({
+						id: chunkId,
+						object: 'chat.completion.chunk',
+						model: modelId,
+						choices: [{ index: 0, delta, finish_reason: finish }],
+					})}\n\n`);
+				};
+				writeChunk({ role: 'assistant', content: contentText }, null);
+				if (toolCalls.length > 0) {
+					writeChunk({ tool_calls: toolCalls }, null);
+				}
+				writeChunk({}, finishReason);
 				res.write('data: [DONE]\n\n');
 				res.end();
 			} else {
@@ -380,7 +455,15 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 					id: `chatcmpl-${Date.now()}`,
 					object: 'chat.completion',
 					model: modelId,
-					choices: [{ index: 0, message: { role: 'assistant', content: replyText }, finish_reason: 'stop' }],
+					choices: [{
+						index: 0,
+						message: {
+							role: 'assistant',
+							content: toolCalls.length > 0 && !contentText ? null : contentText,
+							...(toolCalls.length > 0 ? { tool_calls: toolCalls.map(tc => ({ id: tc.id, type: tc.type, function: tc.function })) } : {}),
+						},
+						finish_reason: finishReason,
+					}],
 				}));
 			}
 		} catch (err) {
@@ -393,13 +476,37 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 		}
 	}
 
-	private formatMessagesAsPrompt(messages: Array<{ role?: string; content?: unknown }>): string {
-		if (messages.length === 1 && typeof messages[0].content === 'string') {
-			return messages[0].content;
+	/**
+	 * Flattens the conversation into a single prompt for the local runtime. Earlier tool calls are
+	 * replayed as `<hermes_tool>` blocks and tool results are labelled with their tool name, so a model
+	 * using emulated tools sees its own history in the same format it is asked to write.
+	 */
+	private formatMessagesAsPrompt(messages: readonly IOpenAIChatMessage[], textTools: boolean): string {
+		if (messages.length === 1 && messages[0].role !== 'tool' && !messages[0].tool_calls?.length) {
+			return messageContentToText(messages[0].content);
 		}
+		const toolNamesById = new Map<string, string>();
 		return messages
 			.map(m => {
-				const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+				const text = messageContentToText(m.content);
+				if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+					const calls = m.tool_calls.map(tc => {
+						const name = tc.function?.name || 'tool';
+						if (tc.id) {
+							toolNamesById.set(tc.id, name);
+						}
+						const rawArgs = tc.function?.arguments ?? '{}';
+						const args = parseLenientJson(rawArgs);
+						return textTools && args && typeof args === 'object' && !Array.isArray(args)
+							? formatHermesTextToolCall(name, args as Record<string, unknown>)
+							: `[Called tool ${name} with arguments ${rawArgs}]`;
+					});
+					return `assistant: ${[text, ...calls].filter(Boolean).join('\n')}`;
+				}
+				if (m.role === 'tool') {
+					const name = (m.tool_call_id && toolNamesById.get(m.tool_call_id)) || m.name || 'tool';
+					return `tool result (${name}):\n${text}`;
+				}
 				return `${m.role ?? 'user'}: ${text}`;
 			})
 			.join('\n\n');

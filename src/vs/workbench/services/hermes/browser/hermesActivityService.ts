@@ -5,10 +5,14 @@
 
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 
 export const IHermesActivityService = createDecorator<IHermesActivityService>('hermesActivityService');
+
+/** How many accepted or rejected changes are kept for display. Pending changes are never evicted. */
+const MAX_RESOLVED_CHANGES = 50;
 
 export type HermesActivityStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -99,6 +103,7 @@ export interface IHermesActivityTask {
 }
 
 export type HermesPendingChangeOp = 'create' | 'edit' | 'delete' | 'rename' | 'command';
+export type HermesFileChangeOp = Exclude<HermesPendingChangeOp, 'command'>;
 export type HermesPendingChangeStatus = 'pending' | 'approved' | 'rejected';
 
 export interface IDiffLine {
@@ -125,16 +130,28 @@ export interface IHermesPendingChange {
 	resolvedAt?: number;
 	error?: string;
 	resultOutput?: string;
+	/**
+	 * `true` when the change is already written to the workspace: accepting keeps it and rejecting
+	 * reverts it. `false` for changes that only exist in Hermes (staged by earlier versions, or
+	 * commands awaiting approval), which accepting applies.
+	 */
+	readonly appliedToDisk: boolean;
 }
 
-export interface IHermesStagedOverlayEntry {
-	readonly id: string;
-	readonly filePath: string;
-	readonly operation: 'create' | 'edit' | 'delete' | 'rename';
-	readonly originalContent: string;
-	readonly proposedContent: string;
-	readonly renameTo?: string;
+/**
+ * Callbacks that run when a tracked change is accepted or rejected. They receive the change in
+ * its latest state, because successive edits of one file are folded into a single change.
+ */
+export interface IHermesChangeHandlers {
+	/** Runs on Accept. A thrown error keeps the change pending and is shown with it. */
+	readonly accept?: (change: IHermesPendingChange) => Promise<string | void>;
+	/** Runs on Reject, for example to revert a change that is on disk. A thrown error keeps the change pending and is shown with it. */
+	readonly reject?: (change: IHermesPendingChange) => Promise<void>;
 }
+
+export type HermesRestorableChange = Pick<IHermesPendingChange, 'id' | 'taskId' | 'sessionResource' | 'filePath' | 'renameTo' | 'originalContent' | 'proposedContent' | 'createdAt' | 'appliedToDisk'> & {
+	readonly operation: HermesFileChangeOp;
+};
 
 export interface IHermesActivityService {
 	readonly _serviceBrand: undefined;
@@ -158,22 +175,23 @@ export interface IHermesActivityService {
 	cancelActiveTask(): void;
 	clearHistory(): void;
 
-	stageFileChange(
+	/**
+	 * Tracks a change that is already written to the workspace so the user can keep (Accept) or
+	 * revert (Reject) it. A pending change of the same file is updated instead, keeping its original
+	 * content, and dropped when the file is back to that original. Returns the tracked change, or
+	 * `undefined` when nothing is left to review.
+	 */
+	recordAppliedChange(
 		taskId: string,
 		filePath: string,
-		operation: 'create' | 'edit' | 'delete' | 'rename',
-		originalContent: string,
-		proposedContent: string,
-		applyFn: () => Promise<string | void>,
-		options?: { renameTo?: string; rejectFn?: () => Promise<void> | void }
-	): IHermesPendingChange;
-	getStagedFile(filePath: string): IHermesPendingChange | undefined;
+		operation: HermesFileChangeOp,
+		contentBefore: string,
+		contentAfter: string,
+		handlers: IHermesChangeHandlers,
+		options?: { renameTo?: string }
+	): IHermesPendingChange | undefined;
 	getPendingFileChanges(taskId?: string, sessionResource?: string): readonly IHermesPendingChange[];
-	getStagedOverlaySnapshot(): readonly IHermesStagedOverlayEntry[];
-	restorePendingChange(
-		entry: Pick<IHermesPendingChange, 'id' | 'taskId' | 'filePath' | 'operation' | 'renameTo' | 'originalContent' | 'proposedContent' | 'createdAt'>,
-		applyFn: () => Promise<string | void>
-	): IHermesPendingChange;
+	restorePendingChange(entry: HermesRestorableChange, handlers: IHermesChangeHandlers): IHermesPendingChange;
 
 	addPendingChange(
 		taskId: string,
@@ -185,9 +203,9 @@ export interface IHermesActivityService {
 		rejectFn?: () => Promise<void> | void
 	): IHermesPendingChange;
 	approveChange(changeId: string): Promise<void>;
-	rejectChange(changeId: string): void;
+	rejectChange(changeId: string): Promise<void>;
 	approveAllPending(sessionResource?: string): Promise<void>;
-	rejectAllPending(sessionResource?: string): void;
+	rejectAllPending(sessionResource?: string): Promise<void>;
 }
 
 /**
@@ -267,10 +285,11 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 
 	private readonly _tasks: IHermesActivityTask[] = [];
 	private readonly _pendingChanges: IHermesPendingChange[] = [];
-	private readonly _applyCallbacks = new Map<string, () => Promise<string | void>>();
-	private readonly _rejectCallbacks = new Map<string, () => Promise<void> | void>();
-	private readonly _approvingIds = new Set<string>();
+	private readonly _changeHandlers = new Map<string, IHermesChangeHandlers>();
+	private readonly _busyChangeIds = new Set<string>();
 	private readonly _cancelCallbacks = new Map<string, () => void>();
+	/** Keeps ids unique across restarts, since changes are restored from storage with their ids. */
+	private readonly _idPrefix = generateUuid().slice(0, 8);
 	private _seq = 1;
 
 	getTasks(sessionResource?: string): readonly IHermesActivityTask[] {
@@ -297,7 +316,7 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 	}
 
 	startTask(title: string, modelId: string, onCancel?: () => void, sessionResource?: string): string {
-		const id = `task-${this._seq++}`;
+		const id = `task-${this._idPrefix}-${this._seq++}`;
 		const task: IHermesActivityTask = {
 			id,
 			sessionResource,
@@ -488,17 +507,29 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		this.completeTask(active.id, 'cancelled', 'Stopped by user');
 	}
 
-	private normalizeStagedPath(filePath: string): string {
+	private normalizePath(filePath: string): string {
 		return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
 	}
 
-	getStagedFile(filePath: string): IHermesPendingChange | undefined {
-		const norm = this.normalizeStagedPath(filePath);
+	/**
+	 * The path a pending file change currently occupies in the workspace.
+	 */
+	private currentPathOf(change: IHermesPendingChange): string {
+		return change.operation === 'rename' && change.renameTo ? change.renameTo : change.filePath;
+	}
+
+	private findPendingFileChange(normalizedPath: string): IHermesPendingChange | undefined {
 		return this._pendingChanges.find(c =>
 			c.status === 'pending'
 			&& c.operation !== 'command'
-			&& (this.normalizeStagedPath(c.filePath) === norm || (c.renameTo && this.normalizeStagedPath(c.renameTo) === norm))
+			&& !this._busyChangeIds.has(c.id)
+			&& this.currentPathOf(c) === normalizedPath
 		);
+	}
+
+	private matchesSession(change: IHermesPendingChange, sessionResource: string | undefined): boolean {
+		// Changes without a chat session (such as ones restored from an older version) belong to every session
+		return !sessionResource || !change.sessionResource || change.sessionResource === sessionResource;
 	}
 
 	getPendingFileChanges(taskId?: string, sessionResource?: string): readonly IHermesPendingChange[] {
@@ -506,118 +537,163 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 			c.status === 'pending'
 			&& c.operation !== 'command'
 			&& (!taskId || c.taskId === taskId)
-			&& (!sessionResource || c.sessionResource === sessionResource)
+			&& this.matchesSession(c, sessionResource)
 		);
 	}
 
-	getStagedOverlaySnapshot(): readonly IHermesStagedOverlayEntry[] {
-		return this._pendingChanges
-			.filter((c): c is IHermesPendingChange & { operation: 'create' | 'edit' | 'delete' | 'rename' } =>
-				c.status === 'pending' && c.operation !== 'command'
-			)
-			.map(c => ({
-				id: c.id,
-				filePath: c.filePath,
-				operation: c.operation,
-				originalContent: c.originalContent,
-				proposedContent: c.proposedContent,
-				renameTo: c.renameTo,
-			}));
-	}
-
-	stageFileChange(
+	recordAppliedChange(
 		taskId: string,
 		filePath: string,
-		operation: 'create' | 'edit' | 'delete' | 'rename',
-		originalContent: string,
-		proposedContent: string,
-		applyFn: () => Promise<string | void>,
-		options?: { renameTo?: string; rejectFn?: () => Promise<void> | void }
-	): IHermesPendingChange {
-		const norm = this.normalizeStagedPath(filePath);
-		const existing = this._pendingChanges.find(c =>
-			c.status === 'pending'
-			&& c.operation !== 'command'
-			&& (this.normalizeStagedPath(c.filePath) === norm || (c.renameTo && this.normalizeStagedPath(c.renameTo) === norm))
-		);
-
-		if (existing) {
-			// Accumulate multiple modifications onto the same staged entry against its original baseline
-			if (existing.operation === 'create' && operation === 'delete') {
-				// Creating then deleting a new file in the same staging session cancels out
-				this._pendingChanges.splice(this._pendingChanges.indexOf(existing), 1);
-				this._applyCallbacks.delete(existing.id);
-				this._rejectCallbacks.delete(existing.id);
-				this._onDidChangeActivity.fire();
-				return existing;
-			}
-			if (existing.operation !== 'create') {
-				existing.operation = operation;
-			}
-			existing.taskId = taskId;
-			if (options?.renameTo) {
-				existing.renameTo = options.renameTo;
-			}
-			existing.proposedContent = proposedContent;
-			const diff = computeLineDiff(existing.originalContent, proposedContent);
-			existing.diffLines = diff.diffLines;
-			existing.addedCount = diff.addedCount;
-			existing.removedCount = diff.removedCount;
-			this._applyCallbacks.set(existing.id, applyFn);
-			if (options?.rejectFn) {
-				this._rejectCallbacks.set(existing.id, options.rejectFn);
-			}
-			this._onDidChangeActivity.fire();
-			return existing;
+		operation: HermesFileChangeOp,
+		contentBefore: string,
+		contentAfter: string,
+		handlers: IHermesChangeHandlers,
+		options?: { renameTo?: string }
+	): IHermesPendingChange | undefined {
+		const path = this.normalizePath(filePath);
+		const renameTo = options?.renameTo ? this.normalizePath(options.renameTo) : undefined;
+		if (operation === 'rename' && (!renameTo || renameTo === path)) {
+			return undefined;
 		}
 
-		const id = `change-${this._seq++}`;
+		const existing = this.findPendingFileChange(path);
+		if (existing?.appliedToDisk) {
+			return this.mergeAppliedChange(existing, taskId, operation, contentAfter, handlers, renameTo);
+		}
+		if (existing) {
+			// A change that was only staged by an earlier version is superseded by what is now on disk
+			this.removeChange(existing);
+		}
+
+		if (operation === 'edit' && contentBefore === contentAfter) {
+			return undefined;
+		}
+		if (operation !== 'rename' && this.isRevertOfRejectedChange(path, contentBefore, contentAfter)) {
+			// Reported by a workspace scan after Reject reverted the file; it is not a new change
+			return undefined;
+		}
+
 		const parentTask = this._tasks.find(t => t.id === taskId);
-		const { diffLines, addedCount, removedCount } = computeLineDiff(originalContent, proposedContent);
+		const { diffLines, addedCount, removedCount } = computeLineDiff(contentBefore, contentAfter);
 		const change: IHermesPendingChange = {
-			id,
+			id: `change-${this._idPrefix}-${this._seq++}`,
 			taskId,
 			sessionResource: parentTask?.sessionResource,
-			filePath: norm,
+			filePath: path,
 			operation,
-			renameTo: options?.renameTo ? this.normalizeStagedPath(options.renameTo) : undefined,
-			originalContent,
-			proposedContent,
+			renameTo: operation === 'rename' ? renameTo : undefined,
+			originalContent: contentBefore,
+			proposedContent: contentAfter,
 			diffLines,
 			addedCount,
 			removedCount,
 			status: 'pending',
 			createdAt: Date.now(),
+			appliedToDisk: true,
 		};
-		this._pendingChanges.unshift(change);
-		if (this._pendingChanges.length > 50) {
-			const removed = this._pendingChanges.pop();
-			if (removed) {
-				this._applyCallbacks.delete(removed.id);
-				this._rejectCallbacks.delete(removed.id);
-			}
-		}
-		this._applyCallbacks.set(id, applyFn);
-		if (options?.rejectFn) {
-			this._rejectCallbacks.set(id, options.rejectFn);
-		}
+		this.insertChange(change, handlers);
 		this._onDidChangeActivity.fire();
 		return change;
 	}
 
-	restorePendingChange(
-		entry: Pick<IHermesPendingChange, 'id' | 'taskId' | 'filePath' | 'operation' | 'renameTo' | 'originalContent' | 'proposedContent' | 'createdAt'>,
-		applyFn: () => Promise<string | void>
-	): IHermesPendingChange {
+	private mergeAppliedChange(
+		change: IHermesPendingChange,
+		taskId: string,
+		operation: HermesFileChangeOp,
+		contentAfter: string,
+		handlers: IHermesChangeHandlers,
+		renameTo: string | undefined
+	): IHermesPendingChange | undefined {
+		if (operation === 'rename' && renameTo) {
+			if (change.operation === 'create') {
+				change.filePath = renameTo; // a new file that moved is still a new file
+			} else if (change.operation !== 'delete') {
+				change.operation = renameTo === change.filePath ? 'edit' : 'rename';
+				change.renameTo = change.operation === 'rename' ? renameTo : undefined;
+			}
+			change.proposedContent = contentAfter;
+		} else if (operation === 'delete') {
+			if (change.operation === 'create') {
+				// Created and deleted again: nothing is left to review
+				this.removeChange(change);
+				this._onDidChangeActivity.fire();
+				return undefined;
+			}
+			change.operation = 'delete';
+			change.renameTo = undefined;
+			change.proposedContent = '';
+		} else {
+			if (change.operation === 'delete') {
+				change.operation = 'edit'; // the deleted file was written again
+			}
+			change.proposedContent = contentAfter;
+		}
+
+		if (change.operation === 'edit' && change.proposedContent === change.originalContent) {
+			// The file is back to its original content
+			this.removeChange(change);
+			this._onDidChangeActivity.fire();
+			return undefined;
+		}
+
+		change.taskId = taskId;
+		change.error = undefined;
+		const diff = computeLineDiff(change.originalContent, change.proposedContent);
+		change.diffLines = diff.diffLines;
+		change.addedCount = diff.addedCount;
+		change.removedCount = diff.removedCount;
+		this._changeHandlers.set(change.id, handlers);
+		this._onDidChangeActivity.fire();
+		return change;
+	}
+
+	/**
+	 * Whether a reported change exactly undoes the latest change of the file, which the user rejected.
+	 */
+	private isRevertOfRejectedChange(path: string, contentBefore: string, contentAfter: string): boolean {
+		const latest = this._pendingChanges.find(c => c.operation !== 'command' && this.currentPathOf(c) === path);
+		return !!latest
+			&& latest.status === 'rejected'
+			&& latest.appliedToDisk
+			&& latest.operation !== 'rename'
+			&& latest.proposedContent === contentBefore
+			&& latest.originalContent === contentAfter;
+	}
+
+	private insertChange(change: IHermesPendingChange, handlers: IHermesChangeHandlers): void {
+		this._pendingChanges.unshift(change);
+		this._changeHandlers.set(change.id, handlers);
+		// Only resolved changes are evicted: pending ones stay until the user accepts or rejects them
+		let resolvedCount = 0;
+		for (let i = 0; i < this._pendingChanges.length; i++) {
+			const candidate = this._pendingChanges[i];
+			if (candidate.status !== 'pending' && ++resolvedCount > MAX_RESOLVED_CHANGES) {
+				this._changeHandlers.delete(candidate.id);
+				this._pendingChanges.splice(i, 1);
+				i--;
+			}
+		}
+	}
+
+	private removeChange(change: IHermesPendingChange): void {
+		const index = this._pendingChanges.indexOf(change);
+		if (index >= 0) {
+			this._pendingChanges.splice(index, 1);
+		}
+		this._changeHandlers.delete(change.id);
+	}
+
+	restorePendingChange(entry: HermesRestorableChange, handlers: IHermesChangeHandlers): IHermesPendingChange {
 		const existing = this._pendingChanges.find(c => c.id === entry.id);
 		if (existing) {
-			this._applyCallbacks.set(existing.id, applyFn);
+			this._changeHandlers.set(existing.id, handlers);
 			return existing;
 		}
 		const { diffLines, addedCount, removedCount } = computeLineDiff(entry.originalContent, entry.proposedContent);
 		const change: IHermesPendingChange = {
 			id: entry.id,
 			taskId: entry.taskId,
+			sessionResource: entry.sessionResource,
 			filePath: entry.filePath,
 			operation: entry.operation,
 			renameTo: entry.renameTo,
@@ -628,9 +704,10 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 			removedCount,
 			status: 'pending',
 			createdAt: entry.createdAt,
+			appliedToDisk: entry.appliedToDisk,
 		};
 		this._pendingChanges.push(change);
-		this._applyCallbacks.set(change.id, applyFn);
+		this._changeHandlers.set(change.id, handlers);
 		this._onDidChangeActivity.fire();
 		return change;
 	}
@@ -644,11 +721,10 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		applyFn: () => Promise<string | void>,
 		rejectFn?: () => Promise<void> | void
 	): IHermesPendingChange {
-		const id = `change-${this._seq++}`;
 		const parentTask = this._tasks.find(t => t.id === taskId);
 		const { diffLines, addedCount, removedCount } = computeLineDiff(originalContent, proposedContent);
 		const change: IHermesPendingChange = {
-			id,
+			id: `change-${this._idPrefix}-${this._seq++}`,
 			taskId,
 			sessionResource: parentTask?.sessionResource,
 			filePath,
@@ -660,69 +736,50 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 			removedCount,
 			status: 'pending',
 			createdAt: Date.now(),
+			appliedToDisk: false,
 		};
-		this._pendingChanges.unshift(change);
-		if (this._pendingChanges.length > 50) {
-			const removed = this._pendingChanges.pop();
-			if (removed) {
-				this._applyCallbacks.delete(removed.id);
-				this._rejectCallbacks.delete(removed.id);
-			}
-		}
-		this._applyCallbacks.set(id, applyFn);
-		if (rejectFn) {
-			this._rejectCallbacks.set(id, rejectFn);
-		}
+		this.insertChange(change, {
+			accept: () => applyFn(),
+			reject: rejectFn ? async () => { await rejectFn(); } : undefined,
+		});
 		this._onDidChangeActivity.fire();
 		return change;
 	}
 
-	async approveChange(changeId: string): Promise<void> {
-		if (this._approvingIds.has(changeId)) {
-			return;
-		}
+	approveChange(changeId: string): Promise<void> {
+		return this.resolveChange(changeId, 'approved');
+	}
+
+	rejectChange(changeId: string): Promise<void> {
+		return this.resolveChange(changeId, 'rejected');
+	}
+
+	private async resolveChange(changeId: string, status: 'approved' | 'rejected'): Promise<void> {
 		const change = this._pendingChanges.find(c => c.id === changeId);
-		const applyFn = this._applyCallbacks.get(changeId);
-		if (!change || change.status !== 'pending' || !applyFn) {
+		if (!change || change.status !== 'pending' || this._busyChangeIds.has(changeId)) {
 			return;
 		}
-		this._approvingIds.add(changeId);
+		this._busyChangeIds.add(changeId);
 		try {
-			const resultOut = await applyFn();
-			change.status = 'approved';
+			const handlers = this._changeHandlers.get(changeId);
+			if (status === 'approved') {
+				const output = await handlers?.accept?.(change);
+				if (typeof output === 'string' && output) {
+					change.resultOutput = output;
+				}
+			} else {
+				await handlers?.reject?.(change);
+			}
+			change.status = status;
 			change.resolvedAt = Date.now();
 			change.error = undefined;
-			if (typeof resultOut === 'string' && resultOut) {
-				change.resultOutput = resultOut;
-			}
-			this._applyCallbacks.delete(changeId);
-			this._rejectCallbacks.delete(changeId);
+			this._changeHandlers.delete(changeId);
 			this.syncTaskCompletionPhase(change.taskId);
 		} catch (err) {
 			change.error = err instanceof Error ? err.message : String(err);
 		} finally {
-			this._approvingIds.delete(changeId);
+			this._busyChangeIds.delete(changeId);
 		}
-		this._onDidChangeActivity.fire();
-	}
-
-	rejectChange(changeId: string): void {
-		if (this._approvingIds.has(changeId)) {
-			return;
-		}
-		const change = this._pendingChanges.find(c => c.id === changeId);
-		if (!change || change.status !== 'pending') {
-			return;
-		}
-		change.status = 'rejected';
-		change.resolvedAt = Date.now();
-		this._applyCallbacks.delete(changeId);
-		const rejectFn = this._rejectCallbacks.get(changeId);
-		this._rejectCallbacks.delete(changeId);
-		if (rejectFn) {
-			Promise.resolve(rejectFn()).catch(() => undefined);
-		}
-		this.syncTaskCompletionPhase(change.taskId);
 		this._onDidChangeActivity.fire();
 	}
 
@@ -735,21 +792,22 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 	}
 
 	async approveAllPending(sessionResource?: string): Promise<void> {
-		const pending = this._pendingChanges
-			.filter(c => c.status === 'pending' && (!sessionResource || c.sessionResource === sessionResource))
-			.map(c => c.id);
-		for (const id of pending) {
+		for (const id of this.getPendingIds(sessionResource)) {
 			await this.approveChange(id);
 		}
 	}
 
-	rejectAllPending(sessionResource?: string): void {
-		const pending = this._pendingChanges
-			.filter(c => c.status === 'pending' && (!sessionResource || c.sessionResource === sessionResource))
-			.map(c => c.id);
-		for (const id of pending) {
-			this.rejectChange(id);
+	async rejectAllPending(sessionResource?: string): Promise<void> {
+		// Newest first, so that later edits are undone before the earlier ones they build on
+		for (const id of this.getPendingIds(sessionResource)) {
+			await this.rejectChange(id);
 		}
+	}
+
+	private getPendingIds(sessionResource: string | undefined): string[] {
+		return this._pendingChanges
+			.filter(c => c.status === 'pending' && this.matchesSession(c, sessionResource))
+			.map(c => c.id);
 	}
 
 	clearHistory(): void {
@@ -761,7 +819,7 @@ export class HermesActivityService extends Disposable implements IHermesActivity
 		}
 		for (let i = this._pendingChanges.length - 1; i >= 0; i--) {
 			if (this._pendingChanges[i].status !== 'pending') {
-				this._applyCallbacks.delete(this._pendingChanges[i].id);
+				this._changeHandlers.delete(this._pendingChanges[i].id);
 				this._pendingChanges.splice(i, 1);
 			}
 		}
