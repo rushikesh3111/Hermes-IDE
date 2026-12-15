@@ -8,6 +8,13 @@ import { createDecorator } from '../../instantiation/common/instantiation.js';
 
 export const HERMES_BRIDGE_CHANNEL_NAME = 'hermesBridge';
 
+/**
+ * Request header the Hermes-IDE workbench sends to the model bridge so it can enable workbench-only
+ * behavior, such as keeping truncation markers on emulated tool calls.
+ */
+export const HERMES_WORKBENCH_CLIENT_HEADER = 'x-hermes-client';
+export const HERMES_WORKBENCH_CLIENT_VALUE = 'hermes-ide-workbench';
+
 export const IHermesBridgeService = createDecorator<IHermesBridgeService>('hermesBridgeService');
 
 /**
@@ -71,23 +78,19 @@ export interface IHermesCommandResult {
 	readonly stdout: string;
 	readonly stderr: string;
 	readonly exitCode: number;
+	readonly timedOut?: boolean;
 }
 
-export interface IHermesStagedCommandFile {
-	readonly filePath: string;
-	readonly operation: 'create' | 'edit' | 'delete' | 'rename';
-	readonly content: string;
-	readonly renameTo?: string;
-}
-
+/**
+ * A text file that was created, edited or deleted in the workspace since a snapshot was taken.
+ */
 export interface IHermesCapturedWorkspaceChange {
+	/** Path relative to the workspace root, using `/` separators. */
 	readonly filePath: string;
 	readonly operation: 'create' | 'edit' | 'delete';
 	readonly originalContent: string;
 	readonly proposedContent: string;
 }
-
-export type HermesWorkspaceSnapshot = Record<string, { readonly mtimeMs: number; readonly size: number; readonly content?: string }>;
 
 export interface IHermesHttpResponse<T = unknown> {
 	readonly status: number;
@@ -154,9 +157,24 @@ export interface IHermesBridgeService {
 	testCustomProvider(config: IHermesCustomProviderConfig): Promise<IHermesCustomProviderTestResult>;
 	discoverCustomProviderModels(config: IHermesCustomProviderConfig): Promise<readonly IHermesBridgeModel[]>;
 	runCommand(cwd: string, command: string): Promise<IHermesCommandResult>;
-	runCommandInStagedOverlay(cwd: string, command: string, stagedFiles: readonly IHermesStagedCommandFile[]): Promise<IHermesCommandResult>;
-	snapshotWorkspaceFiles(cwd: string): Promise<HermesWorkspaceSnapshot>;
-	captureAndRestoreWorkspaceChanges(cwd: string, baseline: HermesWorkspaceSnapshot, restoreOriginals: boolean): Promise<readonly IHermesCapturedWorkspaceChange[]>;
+	/**
+	 * Records the text files of a workspace in the main process and returns an id for
+	 * {@link diffWorkspaceSnapshot}. File contents never cross the IPC boundary.
+	 */
+	createWorkspaceSnapshot(cwd: string): Promise<string>;
+	/**
+	 * Lists the text files created, edited or deleted since the snapshot was taken or last diffed,
+	 * and moves the snapshot forward to the current state. With `restoreOriginals` the changes are
+	 * undone on disk instead (used by Read-Only Mode).
+	 */
+	diffWorkspaceSnapshot(snapshotId: string, restoreOriginals: boolean): Promise<readonly IHermesCapturedWorkspaceChange[]>;
+	/**
+	 * Re-reads the given workspace-relative files into every snapshot of the workspace, so that
+	 * changes the IDE makes itself (such as reverting a rejected change) are not reported by
+	 * {@link diffWorkspaceSnapshot}.
+	 */
+	refreshWorkspaceSnapshots(cwd: string, relativePaths: readonly string[]): Promise<void>;
+	disposeWorkspaceSnapshot(snapshotId: string): Promise<void>;
 	resolveSafeWorkspacePath(workspaceRoot: string, targetPath: string): Promise<IHermesSafePathResult>;
 
 	gatewayConnect(url: string, authToken?: string): Promise<void>;

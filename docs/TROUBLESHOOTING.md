@@ -68,3 +68,20 @@ Common issues encountered when building, running, or connecting **Hermes-IDE** a
 ### `pnpm` / Node Version Mismatch
 - **Cause:** Using `npm`, `yarn`, or an older Node.js version.
 - **Fix:** Use Node.js `v24.x` (e.g., `v24.22.3`) and `pnpm@12.16.0` as pinned in `package.json`.
+
+## 5. Agent File Changes
+
+### Files created in chat do not appear in the workspace
+
+- **Cause (versions before this fix):** in Review Mode, changes made by the connected Hermes Agent were reverted on disk right after each tool call and kept only as staged proposals, so the agent could not find its own files and looped or wrote elsewhere. Large documents also failed because the default model engine dropped tool definitions and hand-written JSON tool calls broke on newlines and quotes.
+- **Fix:** update Hermes IDE. Changes are now written to disk immediately and listed for review (see [Hermes Agent](HERMES_AGENT.md#file-changes-and-review)). Proposals staged by an older version appear under **Files with changes**: click **Accept** to write them.
+
+### Reject reports "Cannot revert ... it was modified after Hermes changed it"
+
+- **Cause:** the file was edited after the agent's change, so reverting would overwrite those edits.
+- **Fix:** click **Accept** to keep the current file, or undo the change by hand.
+
+### Large tool calls are rejected with HTTP 413
+
+- **Cause:** the model bridge limits request bodies, which contain the whole conversation including file contents.
+- **Fix:** the limit is now 64 MB. If you still hit it, start a new chat to drop old file contents from the history.

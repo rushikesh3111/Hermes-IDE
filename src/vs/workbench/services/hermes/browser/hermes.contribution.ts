@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { RunOnceScheduler, timeout } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
@@ -22,6 +23,7 @@ import { Extensions as ConfigurationExtensions, IConfigurationRegistry } from '.
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { HermesModelEngine, IHermesBridgeService } from '../../../../platform/hermes/common/hermesBridge.js';
+import { buildHermesTextToolInstructions, HermesToolBlockStreamFilter, parseHermesTextToolCalls } from '../../../../platform/hermes/common/hermesToolProtocol.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
@@ -66,7 +68,7 @@ import {
 	saveStagedChangesToStorage,
 	shouldGenerateTaskPlan,
 } from './hermesWorkflowService.js';
-import { buildApplyFnForStagedChange, buildWorkspaceSystemPrompt, executeWorkspaceTool, extractInlineHermesToolCalls, HERMES_WORKSPACE_TOOLS, IHermesToolApprovalRequest } from './hermesWorkspaceTools.js';
+import { buildApplyFnForStagedChange, buildWorkspaceSystemPrompt, createAppliedChangeHandlers, executeWorkspaceTool, HERMES_WORKSPACE_TOOL_SCHEMAS, HERMES_WORKSPACE_TOOLS, IHermesToolApprovalRequest, IWorkspaceToolResult, normalizeWorkspaceToolName } from './hermesWorkspaceTools.js';
 
 export const HERMES_CONNECT_COMMAND_ID = 'hermes.connect';
 export const HERMES_DISCONNECT_COMMAND_ID = 'hermes.disconnect';
@@ -136,8 +138,8 @@ configurationRegistry.registerConfiguration({
 			type: 'string',
 			enum: ['review', 'autoApply', 'readOnly'],
 			enumDescriptions: [
-				localize('hermes.executionMode.review', "Review Mode (Default): All proposed file changes are staged for user Accept/Reject approval before touching disk."),
-				localize('hermes.executionMode.autoApply', "Auto-Apply Mode: File changes are applied directly to disk while still tracked in real time."),
+				localize('hermes.executionMode.review', "Review Mode (Default): File changes are saved to the workspace right away and listed for review. Accept keeps a change, Reject reverts it."),
+				localize('hermes.executionMode.autoApply', "Auto-Apply Mode: File changes are saved to the workspace without review."),
 				localize('hermes.executionMode.readOnly', "Read-Only Mode: Agent can inspect the workspace, but file modifications are blocked."),
 			],
 			default: 'review',
@@ -159,10 +161,11 @@ registerAction2(class SelectHermesExecutionModeAction extends Action2 {
 		const quickInputService = accessor.get(IQuickInputService);
 		const configurationService = accessor.get(IConfigurationService);
 		const current = configurationService.getValue<string>(HermesConfiguration.ExecutionMode) || 'review';
+		const describe = (id: string, text: string) => current === id ? localize('hermes.modeActive', "Active: {0}", text) : text;
 		const picks = [
-			{ id: 'review', label: localize('hermes.modeReview', "Review Mode (Default)"), description: current === 'review' ? 'Active — Stage all changes for Accept/Reject' : 'Stage all changes for Accept/Reject' },
-			{ id: 'autoApply', label: localize('hermes.modeAutoApply', "Auto-Apply Mode"), description: current === 'autoApply' ? 'Active — Apply file changes directly' : 'Apply file changes directly' },
-			{ id: 'readOnly', label: localize('hermes.modeReadOnly', "Read-Only Mode"), description: current === 'readOnly' ? 'Active — Block all file modifications' : 'Block all file modifications' },
+			{ id: 'review', label: localize('hermes.modeReview', "Review Mode (Default)"), description: describe('review', localize('hermes.modeReviewDescription', "Save changes, then Accept to keep or Reject to revert")) },
+			{ id: 'autoApply', label: localize('hermes.modeAutoApply', "Auto-Apply Mode"), description: describe('autoApply', localize('hermes.modeAutoApplyDescription', "Save changes without review")) },
+			{ id: 'readOnly', label: localize('hermes.modeReadOnly', "Read-Only Mode"), description: describe('readOnly', localize('hermes.modeReadOnlyDescription', "Block all file modifications")) },
 		];
 		const picked = await quickInputService.pick(picks, { placeHolder: localize('hermes.pickExecutionMode', "Select Hermes Agent file execution mode") });
 		if (picked) {
@@ -272,7 +275,7 @@ registerAction2(class ApproveHermesChangeAction extends Action2 {
 	constructor() {
 		super({
 			id: HERMES_APPROVE_CHANGE_COMMAND_ID,
-			title: localize2('hermes.approveChange', "Hermes: Accept Staged Change"),
+			title: localize2('hermes.approveChange', "Hermes: Accept Change"),
 			icon: Codicon.check,
 			f1: false,
 			menu: [{
@@ -296,7 +299,9 @@ registerAction2(class ApproveHermesChangeAction extends Action2 {
 			if (ch?.error) {
 				notificationService.error(ch.error);
 			} else if (ch?.status === 'approved') {
-				notificationService.info(localize('hermes.changeApproved', "Applied proposed change to {0}.", ch.filePath));
+				notificationService.info(ch.appliedToDisk
+					? localize('hermes.changeKept', "Kept the change to {0}.", ch.renameTo || ch.filePath)
+					: localize('hermes.changeApproved', "Applied proposed change to {0}.", ch.filePath));
 			}
 		} else {
 			await activityService.approveAllPending();
@@ -308,7 +313,7 @@ registerAction2(class RejectHermesChangeAction extends Action2 {
 	constructor() {
 		super({
 			id: HERMES_REJECT_CHANGE_COMMAND_ID,
-			title: localize2('hermes.rejectChange', "Hermes: Reject Staged Change"),
+			title: localize2('hermes.rejectChange', "Hermes: Reject Change"),
 			icon: Codicon.discard,
 			f1: false,
 			menu: [{
@@ -327,13 +332,17 @@ registerAction2(class RejectHermesChangeAction extends Action2 {
 		const parsed = arg instanceof URI ? parseStagedDiffUri(arg) : (typeof arg === 'string' && arg.startsWith(`${HERMES_STAGED_SCHEME}:`) ? parseStagedDiffUri(URI.parse(arg)) : undefined);
 		const changeId = parsed?.changeId ?? (typeof arg === 'string' ? arg : undefined) ?? (editorService.activeEditor?.resource ? parseStagedDiffUri(editorService.activeEditor.resource)?.changeId : undefined);
 		if (changeId) {
-			activityService.rejectChange(changeId);
+			await activityService.rejectChange(changeId);
 			const ch = activityService.getPendingChanges().find(c => c.id === changeId);
-			if (ch?.status === 'rejected') {
-				notificationService.info(localize('hermes.changeRejected', "Rejected proposed change to {0}. Original file preserved.", ch.filePath));
+			if (ch?.error) {
+				notificationService.error(ch.error);
+			} else if (ch?.status === 'rejected') {
+				notificationService.info(ch.appliedToDisk
+					? localize('hermes.changeReverted', "Reverted the change to {0}.", ch.filePath)
+					: localize('hermes.changeRejected', "Rejected proposed change to {0}. Original file preserved.", ch.filePath));
 			}
 		} else {
-			activityService.rejectAllPending();
+			await activityService.rejectAllPending();
 		}
 	}
 });
@@ -342,7 +351,7 @@ registerAction2(class ReviewHermesChangesAction extends Action2 {
 	constructor() {
 		super({
 			id: HERMES_REVIEW_CHANGES_COMMAND_ID,
-			title: localize2('hermes.reviewChanges', "Hermes: Review Staged File Changes"),
+			title: localize2('hermes.reviewChanges', "Hermes: Review File Changes"),
 			f1: true,
 		});
 	}
@@ -356,7 +365,7 @@ registerAction2(class ReviewHermesChangesAction extends Action2 {
 
 		const pending = activityService.getPendingFileChanges();
 		if (pending.length === 0) {
-			notificationService.info(localize('hermes.noStagedChanges', "No staged Hermes file changes are pending review."));
+			notificationService.info(localize('hermes.noStagedChanges', "No Hermes file changes are waiting for review."));
 			return;
 		}
 
@@ -365,7 +374,7 @@ registerAction2(class ReviewHermesChangesAction extends Action2 {
 			await editorService.openEditor({
 				original: { resource: buildStagedDiffUri(target.id, 'original', target.filePath) },
 				modified: { resource: buildStagedDiffUri(target.id, 'modified', target.renameTo || target.filePath) },
-				label: `${target.filePath} (Staged Diff)`,
+				label: localize('hermes.changeDiffLabel', "{0} (Hermes Change)", target.renameTo || target.filePath),
 				options: { preserveFocus: false },
 			});
 			return;
@@ -382,7 +391,7 @@ registerAction2(class ReviewHermesChangesAction extends Action2 {
 		const input = instantiationService.createInstance(
 			MultiDiffEditorInput,
 			source,
-			localize('hermes.multiDiffTitle', "Hermes Staged Changes ({0} files)", pending.length),
+			localize('hermes.multiDiffTitle', "Hermes File Changes ({0} files)", pending.length),
 			items,
 			false,
 		);
@@ -426,11 +435,6 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		this.permissionManager = this._register(new HermesPermissionManager(this.storageService));
 		const stagedContentProvider = this._register(new HermesStagedContentProvider(this.activityService, modelService, languageService));
 		this._register(textModelService.registerTextModelContentProvider(HERMES_STAGED_SCHEME, stagedContentProvider));
-
-		this.restoreStagedWorkspaceChanges();
-		this._register(this.activityService.onDidChangeActivity(() => {
-			saveStagedChangesToStorage(this.storageService, this.activityService);
-		}));
 
 		const contrib = this;
 		this._register(registerAction2(class RevokeHermesPermissionsAction extends Action2 {
@@ -508,6 +512,18 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		} catch {
 			this.bridgeService = undefined;
 		}
+
+		// Changes still waiting for review survive restarts. Restore them once the bridge is available,
+		// because accepting or reverting them validates paths through it.
+		this.restoreStagedWorkspaceChanges();
+		const saveScheduler = this._register(new RunOnceScheduler(() => saveStagedChangesToStorage(this.storageService, this.activityService), 300));
+		this._register(this.activityService.onDidChangeActivity(() => saveScheduler.schedule()));
+		this._register(this.storageService.onWillSaveState(() => {
+			if (saveScheduler.isScheduled()) {
+				saveScheduler.cancel();
+				saveStagedChangesToStorage(this.storageService, this.activityService);
+			}
+		}));
 
 		this._statusBarEntry = this._register(statusbarService.addEntry(
 			this.buildStatusBarEntry(this.hermesService.connectionState),
@@ -795,14 +811,18 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			}
 		};
 
-		const fileEditToolNames = new Set(['write_file', 'patch', 'edit_file', 'create_file', 'delete_file', 'patch_file', 'apply_patch']);
+		const fileEditToolNames = new Set(['write_file', 'patch', 'edit_file', 'create_file', 'append_file', 'delete_file', 'patch_file', 'apply_patch']);
 		const readOnlyToolNames = new Set(['read_file', 'list_dir', 'search_files', 'web_search', 'web_extract', 'skill_view', 'skills_list', 'clarify', 'session_search', 'memory']);
 		const executionMode = this.getExecutionMode();
-		const turnBaselinePromise = cwd && this.bridgeService
-			? this.bridgeService.snapshotWorkspaceFiles(cwd).catch(() => undefined)
-			: undefined;
+		const bridgeService = this.bridgeService;
+		// Hermes Agent runs its tools itself and writes straight to the workspace. Comparing the workspace with
+		// a snapshot from the start of the turn lists what the tools changed for review (Review Mode), or
+		// undoes it (Read-Only Mode). The changes stay on disk, so the agent can read and build on them.
+		const workspaceSnapshotPromise: Promise<string | undefined> = cwd && bridgeService && executionMode !== 'autoApply'
+			? bridgeService.createWorkspaceSnapshot(cwd).catch(() => undefined)
+			: Promise.resolve(undefined);
 		const preEditSnapshots = new Map<string, Promise<{ relPath: string; targetUri: URI; existed: boolean; originalContent: string } | undefined>>();
-		const postEditTasks: Promise<void>[] = [];
+		let changeCapture: Promise<void> = Promise.resolve();
 		const executedCommands: Array<{ command: string; output: string; isError: boolean }> = [];
 
 		const resolveGatewayFileTarget = (args: Record<string, unknown>): { rawPath: string; targetUri: URI; relPath: string } | undefined => {
@@ -823,6 +843,54 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			}
 			return { rawPath: cleaned, targetUri, relPath: rel };
 		};
+
+		const captureToolChanges = async (preEdit: Promise<{ relPath: string; targetUri: URI; existed: boolean; originalContent: string } | undefined> | undefined): Promise<void> => {
+			if (!rootUri) {
+				return;
+			}
+			const snapshotId = await workspaceSnapshotPromise;
+			if (snapshotId && bridgeService) {
+				const changes = await bridgeService.diffWorkspaceSnapshot(snapshotId, executionMode === 'readOnly');
+				if (executionMode === 'readOnly') {
+					if (changes.length > 0) {
+						progress([{
+							kind: 'warning',
+							content: new MarkdownString(localize('hermes.readOnlyUndone', "Read-Only Mode: undid the agent's changes to {0}.", changes.map(c => c.filePath).join(', '))),
+							isError: false,
+						}]);
+					}
+					return;
+				}
+				for (const change of changes) {
+					this.activityService.recordAppliedChange(taskId, change.filePath, change.operation, change.originalContent, change.proposedContent, createAppliedChangeHandlers(rootUri, this.fileService, bridgeService));
+				}
+			} else if (preEdit) {
+				// No workspace snapshot: compare the file the tool targeted with its state at tool start
+				const snap = await preEdit;
+				if (!snap) {
+					return;
+				}
+				const existsAfter = await this.fileService.exists(snap.targetUri);
+				const contentAfter = existsAfter ? (await this.fileService.readFile(snap.targetUri)).value.toString() : '';
+				if (existsAfter === snap.existed && contentAfter === snap.originalContent) {
+					return;
+				}
+				if (executionMode === 'readOnly') {
+					if (snap.existed) {
+						await this.fileService.writeFile(snap.targetUri, VSBuffer.fromString(snap.originalContent));
+					} else if (existsAfter) {
+						await this.fileService.del(snap.targetUri, { recursive: true });
+					}
+					return;
+				}
+				const operation = !existsAfter ? 'delete' : snap.existed ? 'edit' : 'create';
+				this.activityService.recordAppliedChange(taskId, snap.relPath, operation, snap.originalContent, contentAfter, createAppliedChangeHandlers(rootUri, this.fileService, bridgeService));
+			}
+			syncLiveMultiDiff();
+		};
+
+		// Give the snapshot a moment to finish, so that the first tool call is compared with the state before it
+		await Promise.race([workspaceSnapshotPromise, timeout(3000)]);
 
 		return new Promise<IChatAgentResult>((resolve) => {
 			const turnStore = new DisposableStore();
@@ -854,6 +922,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					}
 					this.activityService.completeTask(taskId, status, summary);
 					turnStore.dispose();
+					changeCapture
+						.then(() => workspaceSnapshotPromise)
+						.then(snapshotId => snapshotId ? bridgeService?.disposeWorkspaceSnapshot(snapshotId) : undefined)
+						.catch(() => undefined);
 					resolve(result);
 				}
 			};
@@ -1116,7 +1188,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				const changeId = pendingServerRequests.get(reqKey);
 				if (changeId) {
 					pendingServerRequests.delete(reqKey);
-					this.activityService.rejectChange(changeId);
+					void this.activityService.rejectChange(changeId);
 				}
 			}));
 
@@ -1164,19 +1236,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 							this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
 						}
 
-						if (fileEditToolNames.has(toolName)) {
+						if (fileEditToolNames.has(toolName) && executionMode !== 'autoApply') {
 							const targetInfo = resolveGatewayFileTarget(args);
 							if (targetInfo) {
 								preEditSnapshots.set(toolId, (async () => {
-									const existingStaged = this.activityService.getStagedFile(targetInfo.relPath);
-									if (existingStaged) {
-										return {
-											relPath: targetInfo.relPath,
-											targetUri: targetInfo.targetUri,
-											existed: existingStaged.operation !== 'create',
-											originalContent: existingStaged.originalContent,
-										};
-									}
 									const existed = await this.fileService.exists(targetInfo.targetUri);
 									const originalContent = existed
 										? (await this.fileService.readFile(targetInfo.targetUri)).value.toString()
@@ -1261,68 +1324,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 							});
 						}
 
-						const snapPromise = preEditSnapshots.get(toolId);
+						const preEdit = preEditSnapshots.get(toolId);
 						preEditSnapshots.delete(toolId);
-						if (!explicitFailure && rootUri && cwd) {
-							if (snapPromise && executionMode !== 'autoApply') {
-								postEditTasks.push((async () => {
-									const snap = await snapPromise;
-									if (!snap) {
-										return;
-									}
-									const existsAfter = await this.fileService.exists(snap.targetUri);
-									let op: 'create' | 'edit' | 'delete' = snap.existed ? 'edit' : 'create';
-									let proposedContent = '';
-									if (toolName === 'delete_file' || !existsAfter) {
-										op = 'delete';
-										proposedContent = '';
-									} else {
-										proposedContent = (await this.fileService.readFile(snap.targetUri)).value.toString();
-									}
-									if (proposedContent === snap.originalContent && op !== 'delete') {
-										return;
-									}
-									// Restore original workspace state on disk until user clicks Accept / Accept All (or always in Read-Only Mode)
-									if (snap.existed) {
-										await this.fileService.writeFile(snap.targetUri, VSBuffer.fromString(snap.originalContent));
-									} else if (existsAfter) {
-										await this.fileService.del(snap.targetUri, { recursive: true });
-									}
-									if (executionMode === 'readOnly') {
-										return;
-									}
-									const applyFn = buildApplyFnForStagedChange(
-										{ filePath: snap.relPath, operation: op, originalContent: snap.originalContent, proposedContent },
-										rootUri,
-										this.fileService,
-										this.bridgeService,
-									);
-									this.activityService.stageFileChange(taskId, snap.relPath, op, snap.originalContent, proposedContent, applyFn);
-									syncLiveMultiDiff();
-								})().catch(() => undefined));
-							} else if (!readOnlyToolNames.has(toolName) && turnBaselinePromise && this.bridgeService && executionMode !== 'autoApply') {
-								const bridgeSvc = this.bridgeService;
-								postEditTasks.push((async () => {
-									const baseline = await turnBaselinePromise;
-									if (!baseline) {
-										return;
-									}
-									const captured = await bridgeSvc.captureAndRestoreWorkspaceChanges(cwd, baseline, true);
-									if (executionMode === 'readOnly' || captured.length === 0) {
-										return;
-									}
-									for (const ch of captured) {
-										const applyFn = buildApplyFnForStagedChange(
-											{ filePath: ch.filePath, operation: ch.operation, originalContent: ch.originalContent, proposedContent: ch.proposedContent },
-											rootUri,
-											this.fileService,
-											bridgeSvc,
-										);
-										this.activityService.stageFileChange(taskId, ch.filePath, ch.operation, ch.originalContent, ch.proposedContent, applyFn);
-									}
-									syncLiveMultiDiff();
-								})().catch(() => undefined));
-							}
+						if (executionMode !== 'autoApply' && (preEdit || !readOnlyToolNames.has(toolName))) {
+							// Tools can change files even when they report a failure, so every write-capable tool is checked
+							changeCapture = changeCapture.then(() => captureToolChanges(preEdit)).catch(() => undefined);
 						}
 
 						if (toolName === 'skill_view') {
@@ -1385,7 +1391,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					case 'message.complete': {
 						const statusStr = typeof ev.payload.status === 'string' ? ev.payload.status : 'completed';
 						const errStr = typeof ev.payload.error === 'string' ? ev.payload.error : '';
-						void Promise.allSettled(postEditTasks).then(() => {
+						void changeCapture.then(() => {
 							if (statusStr === 'failed' || errStr) {
 								const errMsg = errStr || localize('hermes.completeFailed', "Hermes agent failed to generate a response.");
 								this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId: request.userSelectedModelId };
@@ -1456,15 +1462,6 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			}
 		}
 
-		const customCaps = this.customProviderService.getCapabilitiesForIdentifier(modelId);
-		if (customCaps && !customCaps.supportsTools) {
-			progress([{
-				kind: 'warning',
-				content: new MarkdownString(localize('hermes.customNoTools', "Note: The selected model from {0} does not advertise native tool calling. Hermes will use inline tool fallback where supported.", customCaps.providerName)),
-				isError: false,
-			}]);
-		}
-
 		if (!modelId) {
 			const md = new MarkdownString(
 				localize('hermes.notConnected', "No Hermes models loaded yet. [Connect to Hermes](command:{0}) or check your internet connection.", HERMES_CONNECT_COMMAND_ID)
@@ -1472,6 +1469,19 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			md.isTrusted = { enabledCommands: [HERMES_CONNECT_COMMAND_ID] };
 			progress([{ kind: 'markdownContent', content: md }]);
 			return {};
+		}
+
+		// Models without native function calling get the tools described in the system prompt and write
+		// their tool calls as text, which is parsed here.
+		const customCaps = this.customProviderService.getCapabilitiesForIdentifier(modelId);
+		let useTextTools = (customCaps !== undefined && !customCaps.supportsTools)
+			|| this.languageModelsService.lookupLanguageModel(modelId)?.capabilities?.toolCalling === false;
+		if (customCaps && !customCaps.supportsTools) {
+			progress([{
+				kind: 'warning',
+				content: new MarkdownString(localize('hermes.customNoTools', "Note: The selected model from {0} does not advertise native tool calling. Hermes will describe its tools in the prompt and read tool calls from the reply instead.", customCaps.providerName)),
+				isError: false,
+			}]);
 		}
 
 		const linkedCts = new CancellationTokenSource(token);
@@ -1487,8 +1497,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
 		}
 
+		const executionMode = this.getExecutionMode();
 		const ctxStepId = this.activityService.addStep(taskId, 'inspect', localize('hermes.activity.workspace', "Analyzing workspace structure"));
-		const systemPrompt = await buildWorkspaceSystemPrompt(this.workspaceContextService, this.fileService);
+		const systemPrompt = await buildWorkspaceSystemPrompt(this.workspaceContextService, this.fileService, executionMode);
 		this.activityService.completeStep(taskId, ctxStepId);
 		if (usePlan) {
 			this.updatePlanStepState(taskId, planSteps, 'plan-analyze', 'completed');
@@ -1496,8 +1507,15 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
 		}
 
+		const buildSystemMessage = (): IChatMessage => ({
+			role: ChatMessageRole.System,
+			content: [{
+				type: 'text',
+				value: useTextTools ? `${systemPrompt}\n\n${buildHermesTextToolInstructions(HERMES_WORKSPACE_TOOL_SCHEMAS)}` : systemPrompt,
+			}],
+		});
 		const messages: IChatMessage[] = [
-			{ role: ChatMessageRole.System, content: [{ type: 'text', value: systemPrompt }] },
+			buildSystemMessage(),
 			...history.flatMap(entry => [
 				{ role: ChatMessageRole.User, content: [{ type: 'text' as const, value: entry.request.message }] },
 				{
@@ -1520,15 +1538,15 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		const executedCommands: Array<{ command: string; output: string; isError: boolean }> = [];
 		const folders = this.workspaceContextService.getWorkspace().folders;
 		const rootUri = folders.length > 0 ? folders[0].uri : undefined;
-		const liveDiffObs = observableValue<IChatMultiDiffInnerData>('hermesLiveDiff', { title: 'Staged File Changes', resources: [] });
+		const liveDiffObs = observableValue<IChatMultiDiffInnerData>('hermesLiveDiff', { title: 'File Changes', resources: [] });
 		let multiDiffEmitted = false;
 
 		const syncLiveMultiDiff = () => {
-			const staged = this.activityService.getPendingFileChanges(taskId);
-			if (staged.length === 0) {
+			const changed = this.activityService.getPendingFileChanges(taskId);
+			if (changed.length === 0) {
 				return;
 			}
-			liveDiffObs.set(buildMultiDiffInnerData(staged, rootUri), undefined);
+			liveDiffObs.set(buildMultiDiffInnerData(changed, rootUri), undefined);
 			if (!multiDiffEmitted) {
 				multiDiffEmitted = true;
 				progress([{
@@ -1547,10 +1565,14 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		};
 
 		try {
-			const maxToolTurns = 12;
+			// Large documents are written in several create/append steps, so allow plenty of tool rounds
+			const maxToolTurns = 40;
+			let switchedToTextTools = false;
+			let reachedTurnLimit = true;
 			for (let turn = 0; turn < maxToolTurns; turn++) {
 				if (linkedCts.token.isCancellationRequested) {
 					taskOutcome = 'cancelled';
+					reachedTurnLimit = false;
 					break;
 				}
 
@@ -1563,69 +1585,96 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						: localize('hermes.activity.continuing', "Analyzing tool results (step {0})", turn + 1)
 				);
 
-				const response = await this.languageModelsService.sendChatRequest(
-					modelId,
-					undefined,
-					messages,
-					{ tools: HERMES_WORKSPACE_TOOLS },
-					linkedCts.token
-				);
-
 				let turnText = '';
 				const toolCalls: IChatResponseToolUsePart[] = [];
-
-				for await (const part of response.stream) {
-					const items = Array.isArray(part) ? part : [part];
-					for (const item of items) {
-						if (item.type === 'text' && item.value) {
-							turnText += item.value;
-							totalResponseChars += item.value.length;
-							progress([{ kind: 'markdownContent', content: new MarkdownString(item.value) }]);
-						} else if (item.type === 'tool_use') {
-							toolCalls.push(item);
+				// Tool markup in the reply text is hidden from the chat; the calls are shown as progress instead
+				const displayFilter = new HermesToolBlockStreamFilter();
+				const showText = (text: string) => {
+					if (text) {
+						totalResponseChars += text.length;
+						progress([{ kind: 'markdownContent', content: new MarkdownString(text) }]);
+					}
+				};
+				try {
+					const response = await this.languageModelsService.sendChatRequest(
+						modelId,
+						undefined,
+						messages,
+						useTextTools ? {} : { tools: HERMES_WORKSPACE_TOOLS },
+						linkedCts.token
+					);
+					for await (const part of response.stream) {
+						const items = Array.isArray(part) ? part : [part];
+						for (const item of items) {
+							if (item.type === 'text' && item.value) {
+								turnText += item.value;
+								showText(displayFilter.push(item.value));
+							} else if (item.type === 'tool_use') {
+								toolCalls.push(item);
+							}
 						}
 					}
+					await response.result;
+				} catch (err) {
+					if (!useTextTools && !switchedToTextTools && !turnText && toolCalls.length === 0 && isToolsUnsupportedError(err)) {
+						// The model refused native tools: describe them in the prompt and read the calls from the reply text
+						useTextTools = true;
+						switchedToTextTools = true;
+						messages[0] = buildSystemMessage();
+						this.activityService.completeStep(taskId, modelStepId, localize('hermes.activity.textTools', "Model has no native tool calling; retrying with text tool calls"));
+						turn--;
+						continue;
+					}
+					throw err;
 				}
-				await response.result;
+				showText(displayFilter.flush());
 				this.activityService.completeStep(taskId, modelStepId);
 
+				// Tool calls written in the reply text, by models without native tool calling or that fall back to it
+				let assistantText = turnText;
+				let parseErrors: string[] = [];
 				if (toolCalls.length === 0) {
-					const inlineCalls = extractInlineHermesToolCalls(turnText);
-					if (inlineCalls.length === 0) {
-						break;
-					}
-					for (const ic of inlineCalls) {
-						toolCalls.push({
-							type: 'tool_use',
-							name: ic.name,
-							toolCallId: `inline_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-							parameters: ic.parameters,
-						});
+					const parsed = parseHermesTextToolCalls(turnText, HERMES_WORKSPACE_TOOL_SCHEMAS);
+					parseErrors = parsed.errors;
+					parsed.calls.forEach((call, index) => toolCalls.push({
+						type: 'tool_use',
+						name: call.name,
+						toolCallId: `hermes_text_${turn}_${index}`,
+						parameters: call.arguments,
+					}));
+					if (!useTextTools) {
+						assistantText = parsed.text;
 					}
 				}
+				if (toolCalls.length === 0 && parseErrors.length === 0) {
+					reachedTurnLimit = false;
+					break;
+				}
 
+				// Text tool calls are replayed as text; native ones as tool_use parts with tool_result answers
 				messages.push({
 					role: ChatMessageRole.Assistant,
-					content: [
-						...(turnText ? [{ type: 'text' as const, value: turnText }] : []),
-						...toolCalls,
-					],
+					content: useTextTools
+						? [{ type: 'text', value: turnText }]
+						: [...(assistantText.trim() ? [{ type: 'text' as const, value: assistantText }] : []), ...toolCalls],
 				});
 
+				const textResults: string[] = [];
 				for (const tc of toolCalls) {
 					if (linkedCts.token.isCancellationRequested) {
 						taskOutcome = 'cancelled';
 						break;
 					}
 					const params = (tc.parameters && typeof tc.parameters === 'object') ? tc.parameters as Record<string, unknown> : {};
-					const activityInfo = this.describeToolActivity(tc.name, params);
+					const toolName = normalizeWorkspaceToolName(tc.name);
+					const activityInfo = this.describeToolActivity(toolName, params);
 					this.activityService.setTaskPhase(
 						taskId,
-						tc.name === 'read_file' || tc.name === 'list_dir' || tc.name === 'search_files'
+						toolName === 'read_file' || toolName === 'list_dir' || toolName === 'search_files'
 							? 'Reading files'
-							: tc.name === 'create_file'
+							: toolName === 'create_file' || toolName === 'append_file'
 								? 'Creating files'
-								: tc.name === 'edit_file' || tc.name === 'patch_file' || tc.name === 'rename_file' || tc.name === 'delete_file'
+								: toolName === 'edit_file' || toolName === 'patch_file' || toolName === 'rename_file' || toolName === 'delete_file'
 									? 'Reviewing changes'
 									: 'Tool execution'
 					);
@@ -1649,7 +1698,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						{
 							activityService: this.activityService,
 							taskId,
-							executionMode: this.getExecutionMode(),
+							executionMode,
 							requestApproval: async req => {
 								if (usePlan) {
 									this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'approval_required', req.title);
@@ -1665,9 +1714,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						},
 					);
 
-					if (tc.name === 'run_command') {
+					if (toolName === 'run_command') {
 						executedCommands.push({
-							command: String(params.command ?? ''),
+							command: String(params.command ?? params.cmd ?? ''),
 							output: res.output.split('\n')[0],
 							isError: Boolean(res.isError),
 						});
@@ -1683,29 +1732,45 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						kind: 'progressMessage',
 						id: `hermes-tool-${tc.toolCallId}`,
 						shimmer: false,
-						content: new MarkdownString(
-							res.isError
-								? localize('hermes.toolFailed', "Failed `{0}`: {1}", tc.name, res.output.split('\n')[0])
-								: res.pendingChange
-									? localize('hermes.toolStaged', "Staged `{0}` `{1}` (`+{2}` / `-{3}`)", res.pendingChange.operation, res.pendingChange.filePath, res.pendingChange.addedCount, res.pendingChange.removedCount)
-									: localize('hermes.toolDone', "Completed `{0}`", tc.name)
-						),
+						content: new MarkdownString(this.describeToolResult(tc.name, res)),
 					}]);
 
-					if (res.pendingChange) {
+					if (res.changes && res.changes.length > 0) {
 						syncLiveMultiDiff();
 					}
 
-					messages.push({
-						role: ChatMessageRole.User,
-						content: [{
-							type: 'tool_result',
-							toolCallId: tc.toolCallId,
-							value: [{ type: 'text', value: res.output }],
-							isError: res.isError,
-						}],
-					});
+					if (useTextTools) {
+						textResults.push(`[${res.isError ? 'tool error' : 'tool result'}: ${tc.name}]\n${res.output}`);
+					} else {
+						messages.push({
+							role: ChatMessageRole.User,
+							content: [{
+								type: 'tool_result',
+								toolCallId: tc.toolCallId,
+								value: [{ type: 'text', value: res.output }],
+								isError: res.isError,
+							}],
+						});
+					}
 				}
+				if (parseErrors.length > 0) {
+					textResults.push(`[tool error]\n${parseErrors.join('\n')}`);
+				}
+				if (textResults.length > 0) {
+					messages.push({ role: ChatMessageRole.User, content: [{ type: 'text', value: textResults.join('\n\n') }] });
+				}
+				if (taskOutcome === 'cancelled') {
+					reachedTurnLimit = false;
+					break;
+				}
+			}
+
+			if (reachedTurnLimit) {
+				progress([{
+					kind: 'warning',
+					content: new MarkdownString(localize('hermes.toolTurnLimit', "Hermes stopped after {0} tool steps. Ask it to continue if the task is not finished yet.", maxToolTurns)),
+					isError: false,
+				}]);
 			}
 
 			if (usePlan) {
@@ -1714,16 +1779,16 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, false);
 			}
 
-			const stagedForTask = this.activityService.getPendingFileChanges(taskId);
-			if (stagedForTask.length > 0) {
+			const changedForTask = this.activityService.getPendingFileChanges(taskId);
+			if (changedForTask.length > 0) {
 				syncLiveMultiDiff();
 			}
 
-			if (totalResponseChars === 0 || (usePlan && stagedForTask.length > 0)) {
+			if (totalResponseChars === 0 || (usePlan && changedForTask.length > 0)) {
 				const summaryMd = this.buildFinalTaskSummaryMarkdown({
 					taskOutcome,
 					elapsedMs: Date.now() - startedAt,
-					stagedChanges: stagedForTask,
+					stagedChanges: changedForTask,
 					executedCommands,
 					rootUri,
 					includeHeader: totalResponseChars === 0,
@@ -1760,6 +1825,21 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		}
 
 		return {};
+	}
+
+	private describeToolResult(name: string, res: IWorkspaceToolResult): string {
+		if (res.isError) {
+			return localize('hermes.toolFailed', "Failed `{0}`: {1}", name, res.output.split('\n')[0]);
+		}
+		const changes = res.changes ?? [];
+		if (changes.length === 1) {
+			const change = changes[0];
+			return localize('hermes.toolSaved', "Saved `{0}` (`+{1}` / `-{2}`)", change.renameTo || change.filePath, change.addedCount, change.removedCount);
+		}
+		if (changes.length > 1) {
+			return localize('hermes.toolSavedMany', "Saved changes to {0} files", changes.length);
+		}
+		return localize('hermes.toolCompleted', "Completed `{0}`: {1}", name, res.output.split('\n')[0]);
 	}
 
 	private async requestInlineApproval(
@@ -1881,7 +1961,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			: opts.taskOutcome === 'failed'
 				? 'Failed'
 				: opts.stagedChanges.length > 0
-					? 'Completed (Changes Awaiting Approval)'
+					? 'Completed (Changes Ready for Review)'
 					: 'Completed';
 		const parts: string[] = [];
 		if (opts.includeHeader) {
@@ -1890,7 +1970,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		if (opts.stagedChanges.length > 0) {
 			const totalAdd = opts.stagedChanges.reduce((s, c) => s + c.addedCount, 0);
 			const totalDel = opts.stagedChanges.reduce((s, c) => s + c.removedCount, 0);
-			parts.push(`**Staged File Changes (${opts.stagedChanges.length} files, \`+${totalAdd}\` / \`-${totalDel}\`):**`);
+			parts.push(`**Changed Files (${opts.stagedChanges.length} files, \`+${totalAdd}\` / \`-${totalDel}\`), saved in the workspace and listed under Files with changes:**`);
 			for (const ch of opts.stagedChanges) {
 				const target = opts.rootUri ? joinPath(opts.rootUri, ch.renameTo || ch.filePath).toString() : ch.filePath;
 				parts.push(`- \`${ch.operation.toUpperCase()}\` [${ch.filePath}](${target}) (\`+${ch.addedCount}\` / \`-${ch.removedCount}\`)`);
@@ -1911,10 +1991,13 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		if (!root) {
 			return;
 		}
-		const saved = loadSerializedStagedChanges(this.storageService);
-		for (const item of saved) {
-			const applyFn = buildApplyFnForStagedChange(item, root, this.fileService, this.bridgeService);
-			this.activityService.restorePendingChange(item, applyFn);
+		for (const item of loadSerializedStagedChanges(this.storageService)) {
+			// Entries saved by earlier versions were staged without being written: Accept writes them
+			const appliedToDisk = item.appliedToDisk === true;
+			const handlers = appliedToDisk
+				? createAppliedChangeHandlers(root, this.fileService, this.bridgeService)
+				: { accept: buildApplyFnForStagedChange(item, root, this.fileService, this.bridgeService) };
+			this.activityService.restorePendingChange({ ...item, appliedToDisk }, handlers);
 		}
 	}
 
@@ -1924,7 +2007,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	): void {
 		const pendingCount = this.activityService.getPendingFileChanges().length;
 		const preservedNote = pendingCount > 0
-			? `\n\n> ${pendingCount} staged file change${pendingCount === 1 ? '' : 's'} remain safely preserved in the **Files with changes** panel.`
+			? `\n\n> ${pendingCount} file change${pendingCount === 1 ? ' is' : 's are'} waiting for review in the **Files with changes** panel.`
 			: '';
 		const actions: string[] = [];
 		if (classified.isAuthRequired) {
@@ -2053,22 +2136,28 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	}
 
 	private describeToolActivity(name: string, params: Record<string, unknown>): { kind: HermesActivityStepKind; label: string; filePath?: string } {
-		const targetPath = typeof params.path === 'string' ? params.path : '';
+		const pathValue = params.path ?? params.file_path ?? params.filePath;
+		const targetPath = typeof pathValue === 'string' ? pathValue : '';
 		switch (name) {
 			case 'list_dir':
 				return { kind: 'inspect', label: `Inspecting ${targetPath || '.'}`, filePath: targetPath || undefined };
 			case 'read_file':
 				return { kind: 'read', label: `Reading ${targetPath}`, filePath: targetPath || undefined };
 			case 'search_files':
-				return { kind: 'search', label: `Searching for "${String(params.query ?? '')}"` };
+				return { kind: 'search', label: `Searching for "${String(params.query ?? params.pattern ?? '')}"` };
 			case 'create_file':
-				return { kind: 'create', label: `Creating ${targetPath}`, filePath: targetPath || undefined };
+				return { kind: 'create', label: `Writing ${targetPath}`, filePath: targetPath || undefined };
+			case 'append_file':
+				return { kind: 'edit', label: `Appending to ${targetPath}`, filePath: targetPath || undefined };
 			case 'edit_file':
+			case 'patch_file':
 				return { kind: 'edit', label: `Updating ${targetPath}`, filePath: targetPath || undefined };
+			case 'rename_file':
+				return { kind: 'edit', label: `Moving ${String(params.oldPath ?? params.old_path ?? '')} to ${String(params.newPath ?? params.new_path ?? '')}` };
 			case 'delete_file':
 				return { kind: 'delete', label: `Deleting ${targetPath}` };
 			case 'run_command': {
-				const cmd = String(params.command ?? '').trim();
+				const cmd = String(params.command ?? params.cmd ?? '').trim();
 				const isTest = /\b(test|pytest|jest|vitest|mocha|cargo test|go test)\b/i.test(cmd);
 				return { kind: isTest ? 'test' : 'command', label: isTest ? `Running tests: ${cmd}` : `Running command: ${cmd}` };
 			}
@@ -2076,6 +2165,14 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				return { kind: 'info', label: `Executing ${name}` };
 		}
 	}
+}
+
+/**
+ * Whether a model request failed because the model or provider does not accept native tool definitions.
+ */
+function isToolsUnsupportedError(err: unknown): boolean {
+	const message = err instanceof Error ? err.message : String(err);
+	return /no endpoints? found that supports? tool|(?:does not|doesn't|do not|cannot) support (?:tools|tool use|tool calling|tool calls|function calling)|(?:tools?|tool use|tool calling|function calling) (?:is |are )?(?:not supported|unsupported)/i.test(message);
 }
 
 registerWorkbenchContribution2(HermesContribution.ID, HermesContribution, WorkbenchPhase.AfterRestored);

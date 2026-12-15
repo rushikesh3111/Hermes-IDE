@@ -7,7 +7,8 @@ import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
-import { IHermesBridgeModel, IHermesBridgeService } from '../../../../platform/hermes/common/hermesBridge.js';
+import { HERMES_WORKBENCH_CLIENT_HEADER, HERMES_WORKBENCH_CLIENT_VALUE, IHermesBridgeModel, IHermesBridgeService } from '../../../../platform/hermes/common/hermesBridge.js';
+import { IHermesToolSchema, parseToolCallArgumentsText, toHermesToolSchemas } from '../../../../platform/hermes/common/hermesToolProtocol.js';
 import { ChatAgentLocation } from '../../../contrib/chat/common/constants.js';
 import {
 	ChatMessageRole,
@@ -22,6 +23,22 @@ import {
 
 export const HERMES_VENDOR_ID = 'hermes';
 const HERMES_EXTENSION_ID = new ExtensionIdentifier('hermes.hermes-agent');
+
+/**
+ * Converts an `error` event received inside an SSE stream (for example when the upstream connection
+ * drops mid-response) into the same error shape as a failed HTTP response.
+ */
+function createStreamError(raw: unknown): Error {
+	const info = (raw && typeof raw === 'object' ? raw : { message: String(raw) }) as { message?: unknown; code?: unknown; type?: unknown; isRateLimit?: unknown; isAuthRequired?: unknown };
+	const message = typeof info.message === 'string' && info.message.trim() ? info.message.trim() : 'The model stream reported an error.';
+	const statusCode = typeof info.code === 'number' ? info.code : undefined;
+	const err = new Error(message) as Error & { statusCode?: number; errorType?: string; isRateLimit?: boolean; isAuthRequired?: boolean };
+	err.statusCode = statusCode;
+	err.errorType = typeof info.type === 'string' ? info.type : undefined;
+	err.isRateLimit = info.isRateLimit === true || statusCode === 429;
+	err.isAuthRequired = info.isAuthRequired === true || statusCode === 401 || statusCode === 403;
+	return err;
+}
 
 export class HermesLanguageModelProvider extends Disposable implements ILanguageModelChatProvider {
 
@@ -123,6 +140,7 @@ export class HermesLanguageModelProvider extends Disposable implements ILanguage
 		}
 
 		const tools = Array.isArray(options.tools) && options.tools.length > 0 ? options.tools : undefined;
+		const toolSchemas = new Map<string, IHermesToolSchema>(toHermesToolSchemas(tools).map(s => [s.name, s]));
 		const controller = new AbortController();
 		const cancelSub = token.onCancellationRequested(() => controller.abort());
 
@@ -131,6 +149,7 @@ export class HermesLanguageModelProvider extends Disposable implements ILanguage
 			headers: {
 				'Content-Type': 'application/json',
 				'Authorization': `Bearer ${bridgeToken}`,
+				[HERMES_WORKBENCH_CLIENT_HEADER]: HERMES_WORKBENCH_CLIENT_VALUE,
 			},
 			body: JSON.stringify({
 				model: cleanModelId,
@@ -179,33 +198,92 @@ export class HermesLanguageModelProvider extends Disposable implements ILanguage
 
 		const stream = (async function* (): AsyncIterable<IChatResponsePart> {
 			let buffer = '';
+			let finishReason: string | undefined;
 			const pendingToolCalls = new Map<number, { id: string; name: string; args: string }>();
 
-			function* flushToolCalls(): Iterable<IChatResponsePart> {
+			const flushToolCalls = (): IChatResponsePart[] => {
+				const parts: IChatResponsePart[] = [];
+				// A call cut off by the output limit (finish_reason "length") gets salvaged arguments plus a
+				// truncation marker, so the tool executor can save the partial file and ask for the rest.
+				const truncated = finishReason === 'length';
 				for (const [, tc] of [...pendingToolCalls.entries()].sort((a, b) => a[0] - b[0])) {
 					if (!tc.name) {
 						continue;
 					}
-					let parsedParams: Record<string, unknown> = {};
-					try {
-						parsedParams = tc.args.trim() ? JSON.parse(tc.args) : {};
-					} catch {
-						parsedParams = { raw: tc.args };
-					}
-					yield {
+					parts.push({
 						type: 'tool_use',
 						name: tc.name,
 						toolCallId: tc.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-						parameters: parsedParams,
-					};
+						parameters: parseToolCallArgumentsText(tc.args, truncated, toolSchemas.get(tc.name)),
+					});
 				}
 				pendingToolCalls.clear();
-			}
+				return parts;
+			};
+
+			const processLine = (line: string): { parts: IChatResponsePart[]; done: boolean } => {
+				const trimmed = line.trim();
+				if (!trimmed.startsWith('data:')) {
+					return { parts: [], done: false };
+				}
+				const payload = trimmed.slice(5).trim();
+				if (payload === '[DONE]') {
+					return { parts: flushToolCalls(), done: true };
+				}
+				let parsed: { error?: unknown; choices?: Array<{ delta?: { content?: unknown; tool_calls?: unknown }; finish_reason?: unknown }> };
+				try {
+					parsed = JSON.parse(payload);
+				} catch {
+					return { parts: [], done: false }; // ignore malformed SSE chunk
+				}
+				if (parsed?.error) {
+					throw createStreamError(parsed.error);
+				}
+				const parts: IChatResponsePart[] = [];
+				const choice = parsed?.choices?.[0];
+				const delta = choice?.delta;
+				if (typeof delta?.content === 'string' && delta.content.length > 0) {
+					parts.push({ type: 'text', value: delta.content });
+				}
+				if (Array.isArray(delta?.tool_calls)) {
+					for (const tcDelta of delta.tool_calls as Array<{ index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } }>) {
+						const idx = typeof tcDelta.index === 'number' ? tcDelta.index : 0;
+						let entry = pendingToolCalls.get(idx);
+						if (!entry) {
+							entry = { id: '', name: '', args: '' };
+							pendingToolCalls.set(idx, entry);
+						}
+						if (typeof tcDelta.id === 'string' && tcDelta.id) {
+							entry.id = tcDelta.id;
+						}
+						if (typeof tcDelta.function?.name === 'string' && tcDelta.function.name) {
+							entry.name += tcDelta.function.name;
+						}
+						if (typeof tcDelta.function?.arguments === 'string') {
+							entry.args += tcDelta.function.arguments;
+						} else if (tcDelta.function?.arguments && typeof tcDelta.function.arguments === 'object') {
+							// Some providers send the arguments as an object instead of a JSON string.
+							entry.args += JSON.stringify(tcDelta.function.arguments);
+						}
+					}
+				}
+				if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+					finishReason = choice.finish_reason;
+					if (finishReason === 'tool_calls') {
+						parts.push(...flushToolCalls());
+					}
+				}
+				return { parts, done: false };
+			};
 
 			try {
 				while (true) {
 					const { done, value } = await reader.read();
 					if (done) {
+						// Process a final line that was not terminated by a newline.
+						buffer += decoder.decode();
+						const last = buffer ? processLine(buffer) : { parts: [], done: false };
+						yield* last.parts;
 						yield* flushToolCalls();
 						break;
 					}
@@ -214,51 +292,16 @@ export class HermesLanguageModelProvider extends Disposable implements ILanguage
 					buffer = lines.pop() ?? '';
 
 					for (const line of lines) {
-						const trimmed = line.trim();
-						if (!trimmed.startsWith('data:')) {
-							continue;
-						}
-						const payload = trimmed.slice(5).trim();
-						if (payload === '[DONE]') {
-							yield* flushToolCalls();
+						const result = processLine(line);
+						yield* result.parts;
+						if (result.done) {
 							return;
-						}
-						try {
-							const parsed = JSON.parse(payload);
-							const choice = parsed?.choices?.[0];
-							const delta = choice?.delta;
-							if (typeof delta?.content === 'string' && delta.content.length > 0) {
-								yield { type: 'text', value: delta.content };
-							}
-							if (Array.isArray(delta?.tool_calls)) {
-								for (const tcDelta of delta.tool_calls) {
-									const idx = typeof tcDelta.index === 'number' ? tcDelta.index : 0;
-									let entry = pendingToolCalls.get(idx);
-									if (!entry) {
-										entry = { id: '', name: '', args: '' };
-										pendingToolCalls.set(idx, entry);
-									}
-									if (typeof tcDelta.id === 'string' && tcDelta.id) {
-										entry.id = tcDelta.id;
-									}
-									if (typeof tcDelta.function?.name === 'string' && tcDelta.function.name) {
-										entry.name += tcDelta.function.name;
-									}
-									if (typeof tcDelta.function?.arguments === 'string') {
-										entry.args += tcDelta.function.arguments;
-									}
-								}
-							}
-							if (choice?.finish_reason === 'tool_calls') {
-								yield* flushToolCalls();
-							}
-						} catch {
-							// ignore malformed SSE chunk
 						}
 					}
 				}
 			} finally {
 				cancelSub.dispose();
+				reader.cancel().catch(() => undefined);
 			}
 		})();
 
