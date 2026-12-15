@@ -66,11 +66,36 @@ interface IWorkspaceSnapshotFile {
 }
 
 interface IWorkspaceSnapshot {
+	/** The folder as given (resolved), so that a refresh finds its snapshots without waiting. */
+	readonly cwd: string;
 	readonly root: string;
 	readonly files: Map<string, IWorkspaceSnapshotFile>;
 	readonly createdAt: number;
 	/** Whether every file was visited; otherwise a file missing from `files` may have existed before. */
-	readonly complete: boolean;
+	complete: boolean;
+	/** The walks (create, diff) and refreshes of the snapshot, run one at a time in the order they were asked for. */
+	queue: Promise<unknown>;
+	/**
+	 * Paths the user changed (saved, deleted, renamed) whose refresh has not run yet, with a count of the pending
+	 * refreshes. A diff that is running does not report or undo them: they are the user's changes, not the agent's.
+	 */
+	readonly pendingUserChanges: Map<string, number>;
+}
+
+function isPendingUserChange(snapshot: IWorkspaceSnapshot, relPath: string): boolean {
+	for (const changed of snapshot.pendingUserChanges.keys()) {
+		if (relPath === changed || relPath.startsWith(changed + '/')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Runs a task after the snapshot's earlier walks and refreshes. */
+function enqueueSnapshotTask<T>(snapshot: IWorkspaceSnapshot, task: () => Promise<T>): Promise<T> {
+	const run = snapshot.queue.then(task, task);
+	snapshot.queue = run.catch(() => undefined);
+	return run;
 }
 
 export class HermesBridgeMainService extends Disposable implements IHermesBridgeService {
@@ -823,23 +848,29 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 
 	async createWorkspaceSnapshot(cwd: string): Promise<string> {
 		this.pruneWorkspaceSnapshots();
-		const root = await fs.realpath(path.resolve(cwd)).catch(() => path.resolve(cwd));
+		const resolvedCwd = path.resolve(cwd);
+		const root = await fs.realpath(resolvedCwd).catch(() => resolvedCwd);
 		const files = new Map<string, IWorkspaceSnapshotFile>();
-		let budget = SNAPSHOT_MAX_TOTAL_BYTES;
-		const complete = await walkWorkspaceFiles(root, async (relPath, fullPath, stat) => {
-			let content: string | undefined;
-			if (stat.size <= SNAPSHOT_MAX_FILE_BYTES && stat.size <= budget) {
-				// Files are read in parallel, so the budget is reserved before reading
-				budget -= stat.size;
-				content = await readTextFile(fullPath);
-				if (content === undefined) {
-					budget += stat.size;
-				}
-			}
-			files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content });
-		});
+		// Registered before the walk, so that a file the user saves meanwhile is refreshed after the walk
+		// (the walk may already have read the old content)
 		const id = generateUuid();
-		this._workspaceSnapshots.set(id, { root, files, createdAt: Date.now(), complete });
+		const snapshot: IWorkspaceSnapshot = { cwd: resolvedCwd, root, files, createdAt: Date.now(), complete: false, queue: Promise.resolve(), pendingUserChanges: new Map() };
+		this._workspaceSnapshots.set(id, snapshot);
+		let budget = SNAPSHOT_MAX_TOTAL_BYTES;
+		await enqueueSnapshotTask(snapshot, async () => {
+			snapshot.complete = await walkWorkspaceFiles(root, async (relPath, fullPath, stat) => {
+				let content: string | undefined;
+				if (stat.size <= SNAPSHOT_MAX_FILE_BYTES && stat.size <= budget) {
+					// Files are read in parallel, so the budget is reserved before reading
+					budget -= stat.size;
+					content = await readTextFile(fullPath);
+					if (content === undefined) {
+						budget += stat.size;
+					}
+				}
+				files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content });
+			});
+		});
 		return id;
 	}
 
@@ -848,6 +879,10 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 		if (!snapshot) {
 			return [];
 		}
+		return enqueueSnapshotTask(snapshot, () => this.diffSnapshot(snapshot, restoreOriginals));
+	}
+
+	private async diffSnapshot(snapshot: IWorkspaceSnapshot, restoreOriginals: boolean): Promise<IHermesCapturedWorkspaceChange[]> {
 		const changes: IHermesCapturedWorkspaceChange[] = [];
 		const seen = new Set<string>();
 
@@ -864,6 +899,9 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 				return;
 			}
 			const content = stat.size <= SNAPSHOT_MAX_FILE_BYTES ? await readTextFile(fullPath) : undefined;
+			if (isPendingUserChange(snapshot, relPath)) {
+				return; // the user changed it: the refresh queued behind this diff takes it in
+			}
 			if (content === undefined) {
 				// Binary or too large to review as text: the file stays as written and is no longer compared
 				snapshot.files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content: undefined });
@@ -895,6 +933,9 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 			if (!stillMissing) {
 				continue; // not visited because of the walk limits
 			}
+			if (isPendingUserChange(snapshot, relPath)) {
+				continue; // the user deleted or moved it
+			}
 			if (before.content === undefined) {
 				snapshot.files.delete(relPath);
 				continue;
@@ -921,24 +962,62 @@ export class HermesBridgeMainService extends Disposable implements IHermesBridge
 		if (this._workspaceSnapshots.size === 0 || relativePaths.length === 0) {
 			return;
 		}
-		const root = await fs.realpath(path.resolve(cwd)).catch(() => path.resolve(cwd));
-		for (const snapshot of this._workspaceSnapshots.values()) {
-			if (snapshot.root !== root) {
+		const resolvedCwd = path.resolve(cwd);
+		const relPaths = [...new Set(relativePaths
+			.map(rawPath => rawPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''))
+			.filter(relPath => relPath.length > 0 && isInsideRoot(resolvedCwd, path.join(resolvedCwd, relPath))))];
+		if (relPaths.length === 0) {
+			return;
+		}
+		// Found and marked before any await: a diff that is running or asked for next skips these paths
+		const snapshots = [...this._workspaceSnapshots.values()].filter(snapshot => snapshot.cwd === resolvedCwd || snapshot.root === resolvedCwd);
+		const refreshes: Promise<void>[] = [];
+		for (const snapshot of snapshots) {
+			for (const relPath of relPaths) {
+				snapshot.pendingUserChanges.set(relPath, (snapshot.pendingUserChanges.get(relPath) ?? 0) + 1);
+			}
+			refreshes.push(enqueueSnapshotTask(snapshot, () => this.refreshSnapshot(snapshot, relPaths)).finally(() => {
+				for (const relPath of relPaths) {
+					const count = (snapshot.pendingUserChanges.get(relPath) ?? 1) - 1;
+					if (count > 0) {
+						snapshot.pendingUserChanges.set(relPath, count);
+					} else {
+						snapshot.pendingUserChanges.delete(relPath);
+					}
+				}
+			}));
+		}
+		await Promise.all(refreshes);
+	}
+
+	/** Takes the current state of the given files and folders into the snapshot. */
+	private async refreshSnapshot(snapshot: IWorkspaceSnapshot, relPaths: readonly string[]): Promise<void> {
+		const root = snapshot.root;
+		for (const relPath of relPaths) {
+			const fullPath = path.join(root, relPath);
+			if (!isInsideRoot(root, fullPath)) {
 				continue;
 			}
-			for (const rawPath of relativePaths) {
-				const relPath = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
-				const fullPath = path.join(root, relPath);
-				if (!isInsideRoot(root, fullPath)) {
-					continue;
-				}
-				const stat = await fs.stat(fullPath).catch(() => undefined);
-				if (!stat?.isFile()) {
-					snapshot.files.delete(relPath);
-					continue;
-				}
+			const stat = await fs.stat(fullPath).catch(() => undefined);
+			if (stat?.isFile()) {
 				const content = stat.size <= SNAPSHOT_MAX_FILE_BYTES ? await readTextFile(fullPath) : undefined;
 				snapshot.files.set(relPath, { mtimeMs: stat.mtimeMs, size: stat.size, content });
+				continue;
+			}
+			// A folder, or nothing any more: the snapshot holds its files, not the folder itself.
+			// Drop them all, then take in the files the folder holds now (after a rename or copy).
+			snapshot.files.delete(relPath);
+			const prefix = relPath + '/';
+			for (const key of [...snapshot.files.keys()]) {
+				if (key.startsWith(prefix)) {
+					snapshot.files.delete(key);
+				}
+			}
+			if (stat?.isDirectory()) {
+				await walkWorkspaceFiles(fullPath, async (subPath, subFullPath, subStat) => {
+					const content = subStat.size <= SNAPSHOT_MAX_FILE_BYTES ? await readTextFile(subFullPath) : undefined;
+					snapshot.files.set(prefix + subPath, { mtimeMs: subStat.mtimeMs, size: subStat.size, content });
+				});
 			}
 		}
 	}

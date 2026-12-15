@@ -35,7 +35,8 @@ import { IWorkspaceContextService } from '../../../../platform/workspace/common/
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { MultiDiffEditorInput } from '../../../contrib/multiDiffEditor/browser/multiDiffEditorInput.js';
 import { MultiDiffEditorItem } from '../../../contrib/multiDiffEditor/browser/multiDiffSourceResolverService.js';
-import { IChatMultiDiffInnerData, IChatProgress, IChatService } from '../../../contrib/chat/common/chatService/chatService.js';
+import { ChatRequestQueueKind, IChatLocationData, IChatMultiDiffInnerData, IChatProgress, IChatService } from '../../../contrib/chat/common/chatService/chatService.js';
+import { IChatRequestModeInfo } from '../../../contrib/chat/common/model/chatModel.js';
 import { ChatQuestionCarouselData } from '../../../contrib/chat/common/model/chatProgressTypes/chatQuestionCarouselData.js';
 import { IChatRequestVariableEntry } from '../../../contrib/chat/common/attachments/chatVariableEntries.js';
 import { ChatAgentLocation, ChatModeKind } from '../../../contrib/chat/common/constants.js';
@@ -228,7 +229,9 @@ registerAction2(class ConnectHermesAction extends Action2 {
 		}
 
 		const trimmedUrl = url.trim();
-		const currentAuth = await readHermesSecret(HermesSecretKey.GatewayAuthToken, secretStorageService, configurationService);
+		// The stored token is offered only for the same server: Enter on a new URL must not send the old server's token there
+		const sameServer = trimmedUrl === currentUrl.trim();
+		const currentAuth = sameServer ? await readHermesSecret(HermesSecretKey.GatewayAuthToken, secretStorageService, configurationService) : '';
 		const authInput = await quickInputService.input({
 			title: localize('hermes.authTitle', "Hermes Authentication (Optional)"),
 			prompt: localize('hermes.authPrompt', "Enter username:password (e.g. admin:admin) or token, or press Enter to skip for local 127.0.0.1"),
@@ -427,7 +430,16 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	private readonly permissionManager: HermesPermissionManager;
 	private readonly _gatewaySessionsByResource = new Map<string, string>();
 	/** The last failed task of each chat (by session resource), most recent last. Cleared when the chat sends a new request. */
-	private readonly _failedTasks = new Map<string, { readonly message: string; readonly sessionResource: URI; modelId: string | undefined }>();
+	private readonly _failedTasks = new Map<string, {
+		readonly message: string;
+		readonly sessionResource: URI;
+		modelId: string | undefined;
+		// Sent again with the retry, so that it runs like the original request: same mode, attachments and place
+		readonly modeInfo: IChatRequestModeInfo | undefined;
+		readonly attachedContext: IChatRequestVariableEntry[];
+		readonly location: ChatAgentLocation;
+		readonly locationData: IChatLocationData | undefined;
+	}>();
 	/** Number of Hermes turns running now, in any chat. */
 	private _runningTurns = 0;
 	/** Snapshot refreshes for changes the user made in the IDE during a turn. */
@@ -654,8 +666,14 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		this.registerHermesChatAgent();
 	}
 
-	/** The chat mode (Ask, Edit, Agent) the request was sent in. */
+	/**
+	 * The chat mode (Ask, Edit, Agent) the request was sent in. Only the Chat view has a mode picker: inline
+	 * chat and terminal chat always report Ask, although they are used to change code, so they get no mode.
+	 */
 	private getRequestModeKind(request: IChatAgentRequest): ChatModeKind | undefined {
+		if (request.location !== ChatAgentLocation.Chat) {
+			return undefined;
+		}
 		return this.chatService.getSession(request.sessionResource)?.getRequests().find(r => r.id === request.requestId)?.modeInfo?.kind;
 	}
 
@@ -934,7 +952,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		const startedAt = Date.now();
 		// Set once the turn below is running: Stop in the Activity view ends the chat turn too
 		let stopTurn: (() => void) | undefined;
+		// Stop can be pressed before the turn is running (while the snapshot and attachments are prepared)
+		let stopRequested = false;
 		const taskId = this.activityService.startTask(request.message, 'hermes-agent', () => {
+			stopRequested = true;
 			this.hermesService.interruptSession(sessionId).catch(() => undefined);
 			stopTurn?.();
 		}, sessionKey);
@@ -1627,6 +1648,15 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				}
 			}));
 
+			// Stopped or cancelled while the turn was being prepared: do not send the prompt at all
+			if (stopRequested) {
+				finish({}, 'cancelled', 'Stopped by user');
+				return;
+			}
+			if (token.isCancellationRequested) {
+				finish({}, 'cancelled', 'Cancelled by user');
+				return;
+			}
 			this.hermesService.submitPrompt(sessionId, promptText).catch(err => {
 				const errMsg = err instanceof Error ? err.message : String(err);
 				progress([{ kind: 'warning', content: new MarkdownString(errMsg), isError: true }]);
@@ -2207,7 +2237,16 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	private rememberFailedTask(request: IChatAgentRequest, modelId: string | undefined): void {
 		const key = request.sessionResource.toString();
 		this._failedTasks.delete(key);
-		this._failedTasks.set(key, { message: request.message, sessionResource: request.sessionResource, modelId });
+		const modeInfo = this.chatService.getSession(request.sessionResource)?.getRequests().find(r => r.id === request.requestId)?.modeInfo;
+		this._failedTasks.set(key, {
+			message: request.message,
+			sessionResource: request.sessionResource,
+			modelId,
+			modeInfo,
+			attachedContext: [...request.variables.variables],
+			location: request.location,
+			locationData: request.locationData,
+		});
 	}
 
 	private emitProviderErrorRecovery(
@@ -2282,12 +2321,31 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			return;
 		}
 		this._failedTasks.delete(key);
+		const failed = (reason: string) => {
+			// Keep the task, so that Retry can be clicked again
+			if (!this._failedTasks.has(key)) {
+				this._failedTasks.set(key, task);
+			}
+			this.notificationService.error(localize('hermes.retryFailed', "Could not retry the Hermes task: {0}", reason));
+		};
 		try {
-			// With the model chosen in Switch Model, if any
-			await this.chatService.sendRequest(task.sessionResource, task.message, task.modelId ? { userSelectedModelId: task.modelId } : undefined);
+			// The failed turn can still be finishing (its last change capture): queue the retry behind it
+			const busy = this.chatService.getSession(task.sessionResource)?.requestInProgress.get() ?? false;
+			const result = await this.chatService.sendRequest(task.sessionResource, task.message, {
+				// With the model chosen in Switch Model, if any
+				userSelectedModelId: task.modelId,
+				modeInfo: task.modeInfo,
+				attachedContext: task.attachedContext,
+				location: task.location,
+				locationData: task.locationData,
+				queue: busy ? ChatRequestQueueKind.Queued : undefined,
+			});
+			const final = result.kind === 'queued' ? await result.deferred : result;
+			if (final.kind === 'rejected') {
+				failed(final.reason);
+			}
 		} catch (err) {
-			this._failedTasks.set(key, task);
-			this.notificationService.error(localize('hermes.retryFailed', "Could not retry the Hermes task: {0}", err instanceof Error ? err.message : String(err)));
+			failed(err instanceof Error ? err.message : String(err));
 		}
 	}
 

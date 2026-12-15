@@ -35,6 +35,24 @@ async function isSecretStorePersisted(secretStorageService: ISecretStorageServic
 	return secretStorageService.type === 'persisted';
 }
 
+/**
+ * Where the last settings.json value that was moved is kept (in the secret store, as it is a credential).
+ * A value still in settings.json after it was moved (settings.json could not be written, or Settings Sync
+ * brought it back) is then known to be old, and does not replace a newer stored credential.
+ */
+function movedValueKey(key: HermesSecretKey): string {
+	return `${key}.movedFromSettings`;
+}
+
+/** Removes the plain-text value from settings.json. Fails quietly: it is tried again on the next read. */
+async function removeLegacySetting(key: HermesSecretKey, configurationService: IConfigurationService, logService?: ILogService): Promise<void> {
+	try {
+		await configurationService.updateValue(settingFor(key), undefined, {}, ConfigurationTarget.USER, { donotNotifyError: true });
+	} catch (err) {
+		logService?.warn(`[hermes] Could not remove ${settingFor(key)} from settings.json:`, err instanceof Error ? err.message : String(err));
+	}
+}
+
 function legacySettingValue(configurationService: IConfigurationService, key: HermesSecretKey): string {
 	const value = configurationService.getValue<unknown>(settingFor(key));
 	return typeof value === 'string' ? value.trim() : '';
@@ -56,14 +74,21 @@ export async function readHermesSecret(
 	}
 	if (legacy) {
 		try {
-			await secretStorageService.set(key, legacy);
-			await configurationService.updateValue(settingFor(key), undefined, ConfigurationTarget.USER);
-			logService?.info(`[hermes] Moved ${settingFor(key)} from settings.json to the secret store`);
+			const moved = (await secretStorageService.get(movedValueKey(key)))?.trim();
+			if (moved !== legacy) {
+				// A value put in settings.json since the last move: it becomes the stored credential. Stored only
+				// when it differs, as every store fires a change (and the change handlers read it again).
+				if (((await secretStorageService.get(key))?.trim() ?? '') !== legacy) {
+					await secretStorageService.set(key, legacy);
+				}
+				await secretStorageService.set(movedValueKey(key), legacy);
+				logService?.info(`[hermes] Moved ${settingFor(key)} from settings.json to the secret store`);
+			}
 		} catch (err) {
 			logService?.warn(`[hermes] Could not move ${settingFor(key)} to the secret store:`, err instanceof Error ? err.message : String(err));
 			return legacy;
 		}
-		return legacy;
+		await removeLegacySetting(key, configurationService, logService);
 	}
 	return (await secretStorageService.get(key))?.trim() ?? '';
 }
@@ -85,7 +110,10 @@ export async function writeHermesSecret(
 	} else {
 		await secretStorageService.delete(key);
 	}
-	if (legacySettingValue(configurationService, key)) {
+	const legacy = legacySettingValue(configurationService, key);
+	if (legacy) {
+		// Marked as moved first: if settings.json cannot be written, the old value there must not replace this one
+		await secretStorageService.set(movedValueKey(key), legacy);
 		await configurationService.updateValue(settingFor(key), undefined, ConfigurationTarget.USER);
 	}
 }

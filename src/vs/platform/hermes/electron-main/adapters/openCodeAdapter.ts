@@ -145,11 +145,12 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 			return this._startPromise;
 		}
 
-		this._startPromise = (async () => {
+		// Held until the start is over, the database reset and second try included, so that callers in the
+		// meantime wait for it instead of starting another engine
+		const start = (async () => {
 			try {
 				return await this.spawnServe();
 			} catch (err) {
-				this._startPromise = undefined;
 				const msg = err instanceof Error ? err.message : String(err);
 				// Only a broken or incompatible engine database is reset: a passing SQLite message in the
 				// engine's log (for example "database is locked") must not delete the user's engine data
@@ -160,8 +161,13 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				throw err;
 			}
 		})();
-
-		return this._startPromise;
+		this._startPromise = start;
+		start.catch(() => {
+			if (this._startPromise === start) {
+				this._startPromise = undefined;
+			}
+		});
+		return start;
 	}
 
 	private async spawnServe(): Promise<string> {
@@ -194,16 +200,24 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 			// Stop the engine with the app even when the adapter is not disposed first.
 			const killOnExit = () => killEngineProcess(proc);
 			process.once('exit', killOnExit);
-			proc.once('exit', () => process.removeListener('exit', killOnExit));
+			const removeKillOnExit = () => process.removeListener('exit', killOnExit);
+			proc.once('exit', removeKillOnExit);
+			// A process that could not be started (no engine installed) emits 'error' and 'close', never 'exit'
+			proc.once('close', removeKillOnExit);
+			proc.once('error', () => {
+				if (proc.pid === undefined) {
+					removeKillOnExit();
+				}
+			});
 
 			let settled = false;
+			let started = false;
 			let recentLogs = '';
 			const cleanLog = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
 
 			const timeout = setTimeout(() => {
 				if (!settled) {
 					settled = true;
-					this._startPromise = undefined;
 					killEngineProcess(proc);
 					const cleaned = cleanLog(recentLogs);
 					const detail = cleaned ? `: ${cleaned.slice(-300)}` : '';
@@ -217,6 +231,7 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				const match = text.match(/http:\/\/127\.0\.0\.1:\d+/);
 				if (match && !settled) {
 					settled = true;
+					started = true;
 					clearTimeout(timeout);
 					this._serveUrl = match[0];
 					resolve(match[0]);
@@ -229,14 +244,19 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				if (!settled) {
 					settled = true;
 					clearTimeout(timeout);
-					this._startPromise = undefined;
 					reject(err);
 				}
 			});
 			proc.on('exit', (code, signal) => {
-				this._serveUrl = undefined;
-				this._startPromise = undefined;
-				this._proc = undefined;
+				if (this._proc === proc) {
+					this._proc = undefined;
+					this._serveUrl = undefined;
+				}
+				// A running engine stopped: the next request starts a new one. An engine that exits while
+				// starting fails its start instead, which clears the start when it is over (after any retry).
+				if (started) {
+					this._startPromise = undefined;
+				}
 				if (!settled) {
 					settled = true;
 					clearTimeout(timeout);
