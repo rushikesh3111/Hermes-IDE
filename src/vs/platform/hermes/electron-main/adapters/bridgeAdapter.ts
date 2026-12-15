@@ -23,7 +23,7 @@ export function classifyProviderError(status: number, rawMessage: string): {
 } {
 	const msg = rawMessage.trim();
 	const isAuthMsg = /\b(without signing in|sign in|unauthorized|invalid.*api.?key|missing.*api.?key|authentication required|forbidden)\b|\/login/i.test(msg);
-	const isRateMsg = /\b(allowance|rate.?limit|too many requests|quota|refreshes in)\b/i.test(msg);
+	const isRateMsg = /\b(allowance|rate.?limit|too many requests|quota|refreshes in|usage.?limit|free.?tier.?limit)\b/i.test(msg);
 	const isAuthRequired = status === 401 || status === 403 || isAuthMsg;
 	const isRateLimit = status === 429 || isRateMsg;
 	const errorType: HermesProviderErrorType = isAuthRequired
@@ -103,22 +103,48 @@ export function isTransientStatus(status: number): boolean {
 }
 
 /**
+ * Whether the client closed the connection before the response was completed.
+ */
+export function isClientGone(res: http.ServerResponse): boolean {
+	return res.destroyed && !res.writableFinished;
+}
+
+/**
  * Guards initial response headers and idle gaps between stream chunks without
  * killing long-running, actively streaming LLM responses at a fixed wall-clock cap.
+ * When a client response is given, the upstream request is also cancelled as soon as
+ * the client goes away (for example when the user stops the chat request).
  */
 export class StreamTimeoutController {
 	private readonly _controller = new AbortController();
 	private _timer: ReturnType<typeof setTimeout> | undefined;
+	private _clientClosed = false;
+	private readonly _onClientClose = () => {
+		if (this.clientResponse && isClientGone(this.clientResponse)) {
+			this._clientClosed = true;
+			this._controller.abort(new DOMException('The client closed the request', 'AbortError'));
+		}
+	};
 
 	constructor(
 		private readonly initialTimeoutMs = 90_000,
 		private readonly idleTimeoutMs = 180_000,
+		private readonly clientResponse?: http.ServerResponse,
 	) {
 		this.arm(this.initialTimeoutMs);
+		if (clientResponse) {
+			clientResponse.once('close', this._onClientClose);
+			this._onClientClose();
+		}
 	}
 
 	get signal(): AbortSignal {
 		return this._controller.signal;
+	}
+
+	/** Whether the request was cancelled because the client went away. */
+	get clientClosed(): boolean {
+		return this._clientClosed;
 	}
 
 	touch(): void {
@@ -126,6 +152,11 @@ export class StreamTimeoutController {
 	}
 
 	dispose(): void {
+		this.clearTimer();
+		this.clientResponse?.off('close', this._onClientClose);
+	}
+
+	private clearTimer(): void {
 		if (this._timer) {
 			clearTimeout(this._timer);
 			this._timer = undefined;
@@ -133,7 +164,7 @@ export class StreamTimeoutController {
 	}
 
 	private arm(ms: number): void {
-		this.dispose();
+		this.clearTimer();
 		this._timer = setTimeout(() => {
 			this._controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
 		}, ms);
@@ -158,11 +189,13 @@ export async function forwardOpenAICompatibleRequest(
 	const deferErrorResponse = options?.deferErrorResponse ?? false;
 
 	let lastStatus = 502;
-	let lastIsRateLimit = false;
 	let lastMessage = 'Upstream request failed';
 
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
-		const timeoutCtrl = new StreamTimeoutController();
+		if (isClientGone(res)) {
+			return { ok: false, status: 499, isRateLimit: false, message: 'The client cancelled the request' };
+		}
+		const timeoutCtrl = new StreamTimeoutController(undefined, undefined, res);
 		let upstream: Response;
 		try {
 			upstream = await fetch(endpointUrl, {
@@ -176,9 +209,11 @@ export async function forwardOpenAICompatibleRequest(
 			});
 		} catch (err) {
 			timeoutCtrl.dispose();
+			if (timeoutCtrl.clientClosed) {
+				return { ok: false, status: 499, isRateLimit: false, message: 'The client cancelled the request' };
+			}
 			const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
 			lastStatus = isTimeout ? 408 : 502;
-			lastIsRateLimit = false;
 			lastMessage = isTimeout ? 'Upstream model request timed out' : (err instanceof Error ? err.message : String(err));
 			if (attempt < maxRetries) {
 				await sleep(getRetryDelayMs(attempt, null));
@@ -208,9 +243,11 @@ export async function forwardOpenAICompatibleRequest(
 						}
 					}
 				} catch (streamErr) {
-					const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
-					res.write(`data: ${JSON.stringify({ error: { message: `Stream interrupted: ${msg}`, code: 502 } })}\n\n`);
-					res.write('data: [DONE]\n\n');
+					if (!timeoutCtrl.clientClosed) {
+						const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+						res.write(`data: ${JSON.stringify({ error: { message: `Stream interrupted: ${msg}`, code: 502 } })}\n\n`);
+						res.write('data: [DONE]\n\n');
+					}
 				} finally {
 					timeoutCtrl.dispose();
 					res.end();
@@ -238,7 +275,6 @@ export async function forwardOpenAICompatibleRequest(
 
 		const classified = classifyProviderError(upstream.status, parsedMsg);
 		lastStatus = upstream.status;
-		lastIsRateLimit = classified.isRateLimit;
 		lastMessage = classified.cleanMessage;
 
 		// Only retry transient errors (429, 408, 500, 502, 503, 504); never retry 400/401/403/404

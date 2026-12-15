@@ -12,6 +12,7 @@ import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.j
 import { observableValue } from '../../../../base/common/observable.js';
 import { joinPath, relativePath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
+import { isLocation } from '../../../../editor/common/languages.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
@@ -19,7 +20,7 @@ import { localize, localize2 } from '../../../../nls.js';
 import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
-import { Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
+import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { HermesModelEngine, IHermesBridgeService } from '../../../../platform/hermes/common/hermesBridge.js';
@@ -28,6 +29,7 @@ import { IInstantiationService, ServicesAccessor } from '../../../../platform/in
 import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
+import { ISecretStorageService } from '../../../../platform/secrets/common/secrets.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
@@ -35,10 +37,13 @@ import { MultiDiffEditorInput } from '../../../contrib/multiDiffEditor/browser/m
 import { MultiDiffEditorItem } from '../../../contrib/multiDiffEditor/browser/multiDiffSourceResolverService.js';
 import { IChatMultiDiffInnerData, IChatProgress, IChatService } from '../../../contrib/chat/common/chatService/chatService.js';
 import { ChatQuestionCarouselData } from '../../../contrib/chat/common/model/chatProgressTypes/chatQuestionCarouselData.js';
+import { IChatRequestVariableEntry } from '../../../contrib/chat/common/attachments/chatVariableEntries.js';
 import { ChatAgentLocation, ChatModeKind } from '../../../contrib/chat/common/constants.js';
 import { ChatMessageRole, IChatMessage, IChatResponseToolUsePart, ILanguageModelsService } from '../../../contrib/chat/common/languageModels.js';
 import { IChatAgentHistoryEntry, IChatAgentImplementation, IChatAgentRequest, IChatAgentResult, IChatAgentService } from '../../../contrib/chat/common/participants/chatAgents.js';
 import { IEditorService } from '../../editor/common/editorService.js';
+import { ITextFileService } from '../../textfile/common/textfiles.js';
+import { IWorkingCopyFileService } from '../../workingCopy/common/workingCopyFileService.js';
 import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../statusbar/browser/statusbar.js';
 import { IViewsService } from '../../views/common/viewsService.js';
 import { HermesConfiguration, HermesConnectionState, HermesExecutionMode, IHermesService } from '../common/hermesService.js';
@@ -52,7 +57,9 @@ import './hermesConnectorsView.js';
 import { IHermesCustomProviderService } from './hermesCustomProviderService.js';
 import { openHermesProvidersEditor } from './hermesProvidersEditor.js';
 import { HERMES_VENDOR_ID, HermesLanguageModelProvider } from './hermesLanguageModelProvider.js';
+import { redactGatewayUrl } from './hermesGatewayClient.js';
 import { DEFAULT_HERMES_GATEWAY_URL } from './hermesServiceImpl.js';
+import { HermesSecretKey, onDidChangeHermesSecret, readHermesSecret, writeHermesSecret } from './hermesSecrets.js';
 import {
 	buildInitialTaskPlan,
 	buildMultiDiffInnerData,
@@ -68,7 +75,7 @@ import {
 	saveStagedChangesToStorage,
 	shouldGenerateTaskPlan,
 } from './hermesWorkflowService.js';
-import { buildApplyFnForStagedChange, buildWorkspaceSystemPrompt, createAppliedChangeHandlers, executeWorkspaceTool, HERMES_WORKSPACE_TOOL_SCHEMAS, HERMES_WORKSPACE_TOOLS, IHermesToolApprovalRequest, IWorkspaceToolResult, normalizeWorkspaceToolName } from './hermesWorkspaceTools.js';
+import { buildApplyFnForStagedChange, buildWorkspaceSystemPrompt, createAppliedChangeHandlers, executeWorkspaceTool, HERMES_WORKSPACE_READ_TOOL_SCHEMAS, HERMES_WORKSPACE_READ_TOOLS, HERMES_WORKSPACE_TOOL_SCHEMAS, HERMES_WORKSPACE_TOOLS, IHermesToolApprovalRequest, IWorkspaceToolResult, normalizeWorkspaceToolName } from './hermesWorkspaceTools.js';
 
 export const HERMES_CONNECT_COMMAND_ID = 'hermes.connect';
 export const HERMES_DISCONNECT_COMMAND_ID = 'hermes.disconnect';
@@ -88,19 +95,24 @@ configurationRegistry.registerConfiguration({
 	id: 'hermes',
 	title: localize('hermesConfigurationTitle', "Hermes Agent"),
 	type: 'object',
+	// The gateway address, tokens and bridge network settings are application-scoped so that the
+	// settings of an opened folder cannot send the user's token to another server or expose the bridge.
 	properties: {
 		[HermesConfiguration.GatewayUrl]: {
 			type: 'string',
+			scope: ConfigurationScope.APPLICATION,
 			default: DEFAULT_HERMES_GATEWAY_URL,
 			description: localize('hermes.gatewayUrl', "WebSocket URL of the Hermes gateway (for example, ws://localhost:3000/api/ws or wss://your-server/api/ws)."),
 		},
 		[HermesConfiguration.AuthToken]: {
 			type: 'string',
+			scope: ConfigurationScope.APPLICATION,
 			default: '',
-			description: localize('hermes.authToken', "Optional authentication token or username:password (e.g. admin:admin) for the Hermes gateway."),
+			markdownDescription: localize('hermes.authTokenSecret', "Optional authentication token or username:password for the Hermes gateway. Set it with the **Hermes: Connect to Gateway** command: it is then kept in the OS secret store, and a value typed here is moved there and removed from settings.json. It stays here only when no OS secret store is available."),
 		},
 		[HermesConfiguration.AutoConnect]: {
 			type: 'boolean',
+			scope: ConfigurationScope.APPLICATION,
 			default: true,
 			description: localize('hermes.autoConnect', "Automatically connect to the configured Hermes gateway URL on startup."),
 		},
@@ -121,21 +133,26 @@ configurationRegistry.registerConfiguration({
 		},
 		[HermesConfiguration.ModelApiKey]: {
 			type: 'string',
+			scope: ConfigurationScope.APPLICATION,
 			default: '',
-			description: localize('hermes.modelApiKey', "Optional API key for Hermes platform models."),
+			markdownDescription: localize('hermes.modelApiKeySecret', "Optional API key for Hermes platform models. Set it with the **Hermes: Configure Model API Key** command: it is then kept in the OS secret store, and a value typed here is moved there and removed from settings.json. It stays here only when no OS secret store is available."),
 		},
 		[HermesConfiguration.BridgePort]: {
 			type: 'number',
+			scope: ConfigurationScope.APPLICATION,
 			default: 8083,
 			description: localize('hermes.bridgePort', "Preferred local port for the Hermes model bridge."),
 		},
 		[HermesConfiguration.BridgeHost]: {
 			type: 'string',
+			scope: ConfigurationScope.APPLICATION,
 			default: '127.0.0.1',
 			description: localize('hermes.bridgeHost', "Bind host for the Hermes model bridge (use 127.0.0.1 for local-only, or 0.0.0.0 / server IP for LAN/remote access)."),
 		},
 		[HermesConfiguration.ExecutionMode]: {
 			type: 'string',
+			// A workspace that is not trusted must not be able to turn off review
+			restricted: true,
 			enum: ['review', 'autoApply', 'readOnly'],
 			enumDescriptions: [
 				localize('hermes.executionMode.review', "Review Mode (Default): File changes are saved to the workspace right away and listed for review. Accept keeps a change, Reject reverts it."),
@@ -188,6 +205,7 @@ registerAction2(class ConnectHermesAction extends Action2 {
 		const configurationService = accessor.get(IConfigurationService);
 		const hermesService = accessor.get(IHermesService);
 		const notificationService = accessor.get(INotificationService);
+		const secretStorageService = accessor.get(ISecretStorageService);
 
 		const currentUrl = configurationService.getValue<string>(HermesConfiguration.GatewayUrl) || DEFAULT_HERMES_GATEWAY_URL;
 		const url = await quickInputService.input({
@@ -210,9 +228,7 @@ registerAction2(class ConnectHermesAction extends Action2 {
 		}
 
 		const trimmedUrl = url.trim();
-		await configurationService.updateValue(HermesConfiguration.GatewayUrl, trimmedUrl, ConfigurationTarget.USER);
-
-		const currentAuth = configurationService.getValue<string>(HermesConfiguration.AuthToken) || '';
+		const currentAuth = await readHermesSecret(HermesSecretKey.GatewayAuthToken, secretStorageService, configurationService);
 		const authInput = await quickInputService.input({
 			title: localize('hermes.authTitle', "Hermes Authentication (Optional)"),
 			prompt: localize('hermes.authPrompt', "Enter username:password (e.g. admin:admin) or token, or press Enter to skip for local 127.0.0.1"),
@@ -226,8 +242,11 @@ registerAction2(class ConnectHermesAction extends Action2 {
 			return;
 		}
 
+		// Store the token before the URL: saving the URL can start an automatic reconnect, which must
+		// not send the previous server's token to the new one.
 		const trimmedAuth = authInput.trim();
-		await configurationService.updateValue(HermesConfiguration.AuthToken, trimmedAuth, ConfigurationTarget.USER);
+		await writeHermesSecret(HermesSecretKey.GatewayAuthToken, trimmedAuth, secretStorageService, configurationService);
+		await configurationService.updateValue(HermesConfiguration.GatewayUrl, trimmedUrl, ConfigurationTarget.USER);
 
 		try {
 			await hermesService.connect(trimmedUrl, trimmedAuth || undefined);
@@ -407,7 +426,12 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	private readonly bridgeService: IHermesBridgeService | undefined;
 	private readonly permissionManager: HermesPermissionManager;
 	private readonly _gatewaySessionsByResource = new Map<string, string>();
-	private _lastFailedTask: { message: string; sessionResource: URI; modelId?: string } | undefined;
+	/** The last failed task of each chat (by session resource), most recent last. Cleared when the chat sends a new request. */
+	private readonly _failedTasks = new Map<string, { readonly message: string; readonly sessionResource: URI; modelId: string | undefined }>();
+	/** Number of Hermes turns running now, in any chat. */
+	private _runningTurns = 0;
+	/** Snapshot refreshes for changes the user made in the IDE during a turn. */
+	private _userChangeRefresh: Promise<void> = Promise.resolve();
 
 	constructor(
 		@IHermesService private readonly hermesService: IHermesService,
@@ -423,17 +447,25 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		@IViewsService private readonly viewsService: IViewsService,
 		@IStorageService private readonly storageService: IStorageService,
 		@ITextModelService textModelService: ITextModelService,
-		@IModelService modelService: IModelService,
+		@IModelService private readonly modelService: IModelService,
 		@ILanguageService languageService: ILanguageService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@IEditorService private readonly editorService: IEditorService,
 		@IHermesCustomProviderService private readonly customProviderService: IHermesCustomProviderService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+		@ISecretStorageService private readonly secretStorageService: ISecretStorageService,
+		@ITextFileService textFileService: ITextFileService,
+		@IWorkingCopyFileService workingCopyFileService: IWorkingCopyFileService,
 	) {
 		super();
 
+		// Saves and file operations made in the IDE while a Hermes turn runs are the user's, not the
+		// agent's: move the workspace snapshots forward so they are neither listed for review nor undone.
+		this._register(textFileService.files.onDidSave(e => this.recordUserWorkspaceChange([e.model.resource])));
+		this._register(workingCopyFileService.onDidRunWorkingCopyFileOperation(e => this.recordUserWorkspaceChange(e.files.flatMap(f => f.source ? [f.source, f.target] : [f.target]))));
+
 		this.permissionManager = this._register(new HermesPermissionManager(this.storageService));
-		const stagedContentProvider = this._register(new HermesStagedContentProvider(this.activityService, modelService, languageService));
+		const stagedContentProvider = this._register(new HermesStagedContentProvider(this.activityService, this.modelService, languageService));
 		this._register(textModelService.registerTextModelContentProvider(HERMES_STAGED_SCHEME, stagedContentProvider));
 
 		const contrib = this;
@@ -474,8 +506,8 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				});
 			}
 
-			override async run(): Promise<void> {
-				await contrib.retryLastFailedTask();
+			override async run(_accessor: ServicesAccessor, sessionKey?: unknown): Promise<void> {
+				await contrib.retryLastFailedTask(typeof sessionKey === 'string' ? sessionKey : undefined);
 			}
 		}));
 
@@ -488,8 +520,8 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				});
 			}
 
-			override async run(): Promise<void> {
-				await contrib.switchHermesModel();
+			override async run(_accessor: ServicesAccessor, sessionKey?: unknown): Promise<void> {
+				await contrib.switchHermesModel(typeof sessionKey === 'string' ? sessionKey : undefined);
 			}
 		}));
 
@@ -556,7 +588,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			this.languageModelsService.deltaLanguageModelChatProviderDescriptors([{
 				vendor: HERMES_VENDOR_ID,
 				displayName: 'Hermes',
-				isDefault: true,
+				configuration: undefined,
+				managementCommand: undefined,
+				when: undefined,
 				icon: Codicon.sparkle,
 			}], []);
 
@@ -567,22 +601,25 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				.then(() => this.languageModelsService.selectLanguageModels({ vendor: HERMES_VENDOR_ID }))
 				.catch(() => undefined);
 
+			const resyncBridge = () => {
+				this.syncBridgeConfig().then(() => {
+					if (this.hermesService.connectionState === HermesConnectionState.Connected) {
+						return this.syncBridgeToHermes();
+					}
+					return undefined;
+				}).catch(() => undefined);
+			};
 			this._register(this.configurationService.onDidChangeConfiguration(e => {
 				if (
 					e.affectsConfiguration(HermesConfiguration.ModelEngine) ||
 					e.affectsConfiguration(HermesConfiguration.FreeModelsOnly) ||
-					e.affectsConfiguration(HermesConfiguration.ModelApiKey) ||
 					e.affectsConfiguration(HermesConfiguration.BridgePort) ||
 					e.affectsConfiguration(HermesConfiguration.BridgeHost)
 				) {
-					this.syncBridgeConfig().then(() => {
-						if (this.hermesService.connectionState === HermesConnectionState.Connected) {
-							return this.syncBridgeToHermes();
-						}
-						return undefined;
-					}).catch(() => undefined);
+					resyncBridge();
 				}
 			}));
+			this._register(onDidChangeHermesSecret(HermesSecretKey.ModelApiKey, this.secretStorageService, this.configurationService)(() => resyncBridge()));
 
 			this._register(this.bridgeService.onDidProviderError(err => {
 				const reason = err.isAuthRequired
@@ -617,13 +654,121 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		this.registerHermesChatAgent();
 	}
 
+	/** The chat mode (Ask, Edit, Agent) the request was sent in. */
+	private getRequestModeKind(request: IChatAgentRequest): ChatModeKind | undefined {
+		return this.chatService.getSession(request.sessionResource)?.getRequests().find(r => r.id === request.requestId)?.modeInfo?.kind;
+	}
+
+	/**
+	 * The files, selections and snippets attached to the request (#file, the editor selection, pasted
+	 * code), as text for the model, so that it sees what the user pointed at. Empty when nothing is attached.
+	 */
+	private async buildAttachedContext(request: IChatAgentRequest): Promise<string> {
+		const rootUri = this.workspaceContextService.getWorkspace().folders.at(0)?.uri;
+		const describe = (uri: URI) => (rootUri && relativePath(rootUri, uri)) || uri.fsPath || uri.toString();
+		const sections: string[] = [];
+		let budget = 200_000;
+		const add = (title: string, body: string) => {
+			if (budget <= 0) {
+				return;
+			}
+			const text = body.length > budget ? `${body.slice(0, budget)}\n[... truncated]` : body;
+			budget -= text.length;
+			sections.push(`### ${title}\n\`\`\`\n${text}\n\`\`\``);
+		};
+		const readText = async (uri: URI): Promise<string | undefined> => {
+			const model = this.modelService.getModel(uri);
+			if (model) {
+				return model.getValue();
+			}
+			try {
+				return (await this.fileService.readFile(uri, { limits: { size: 2 * 1024 * 1024 } })).value.toString();
+			} catch {
+				return undefined;
+			}
+		};
+
+		for (const entry of request.variables?.variables ?? []) {
+			if (entry.kind === 'implicit' && !entry.enabled) {
+				continue;
+			}
+			if (entry.kind === 'paste') {
+				add(entry.copiedFrom ? `Pasted code from ${describe(entry.copiedFrom.uri)}` : 'Pasted code', entry.code);
+				continue;
+			}
+			if (entry.kind === 'string') {
+				if (entry.value) {
+					add(entry.name, entry.value);
+				}
+				continue;
+			}
+			const uri = IChatRequestVariableEntry.toUri(entry);
+			if (entry.kind === 'directory') {
+				if (uri) {
+					sections.push(`### Attached folder: ${describe(uri)}`);
+				}
+				continue;
+			}
+			if (entry.kind !== 'file' && entry.kind !== 'implicit' && entry.kind !== 'symbol') {
+				if (typeof entry.value === 'string' && entry.value) {
+					add(entry.name, entry.value);
+				}
+				continue;
+			}
+			if (!uri) {
+				continue;
+			}
+			const text = await readText(uri);
+			if (text === undefined) {
+				sections.push(`### ${describe(uri)}\n(could not be read)`);
+				continue;
+			}
+			const range = isLocation(entry.value) ? entry.value.range : undefined;
+			if (range) {
+				const lines = text.split(/\r?\n/).slice(range.startLineNumber - 1, range.endLineNumber);
+				add(`${describe(uri)}, lines ${range.startLineNumber}-${range.endLineNumber}`, lines.join('\n'));
+			} else {
+				add(describe(uri), text);
+			}
+		}
+		// Inline chat in an editor: the lines the user selected (or the cursor's surroundings)
+		const location = request.locationData;
+		if (location?.type === ChatAgentLocation.EditorInline) {
+			const documentUri = URI.revive(location.document);
+			const text = await readText(documentUri);
+			if (text !== undefined) {
+				const range = location.wholeRange;
+				const lines = text.split(/\r?\n/).slice(range.startLineNumber - 1, range.endLineNumber);
+				add(`${describe(documentUri)}, lines ${range.startLineNumber}-${range.endLineNumber} (selected in the editor)`, lines.join('\n'));
+			}
+		}
+		return sections.length > 0 ? `\n\n## Attached context\n\n${sections.join('\n\n')}` : '';
+	}
+
+	private recordUserWorkspaceChange(resources: readonly URI[]): void {
+		const bridgeService = this.bridgeService;
+		const rootUri = this.workspaceContextService.getWorkspace().folders.at(0)?.uri;
+		if (!bridgeService || !rootUri || this._runningTurns === 0) {
+			return;
+		}
+		const relPaths = resources
+			.map(resource => relativePath(rootUri, resource))
+			.filter((rel): rel is string => !!rel && !rel.startsWith('..'));
+		if (relPaths.length === 0) {
+			return;
+		}
+		this._userChangeRefresh = this._userChangeRefresh
+			.then(() => bridgeService.refreshWorkspaceSnapshots(rootUri.fsPath, relPaths))
+			.catch(() => undefined);
+	}
+
 	private async syncBridgeConfig(): Promise<void> {
 		if (!this.bridgeService) {
 			return;
 		}
 		const engine = this.configurationService.getValue<HermesModelEngine>(HermesConfiguration.ModelEngine) ?? 'primary';
 		const freeOnly = this.configurationService.getValue<boolean>(HermesConfiguration.FreeModelsOnly) ?? true;
-		const apiKey = this.configurationService.getValue<string>(HermesConfiguration.ModelApiKey) ?? '';
+		const apiKey = await readHermesSecret(HermesSecretKey.ModelApiKey, this.secretStorageService, this.configurationService);
 		const preferredPort = this.configurationService.getValue<number>(HermesConfiguration.BridgePort) ?? 8083;
 		const bindHost = this.configurationService.getValue<string>(HermesConfiguration.BridgeHost) || '127.0.0.1';
 
@@ -664,7 +809,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		const isConnected = state === HermesConnectionState.Connected;
 		const welcomeMessage = new MarkdownString(
 			isConnected
-				? localize('hermes.welcomeConnected', "Connected to Hermes at `{0}`. [Change Gateway URL](command:{1})", this.hermesService.gatewayUrl, HERMES_CONNECT_COMMAND_ID)
+				? localize('hermes.welcomeConnected', "Connected to Hermes at `{0}`. [Change Gateway URL](command:{1})", redactGatewayUrl(this.hermesService.gatewayUrl), HERMES_CONNECT_COMMAND_ID)
 				: localize('hermes.welcomeDisconnected', "Ready to chat with Hermes free models, or [Connect to Hermes](command:{0}) for full autonomous agent mode.", HERMES_CONNECT_COMMAND_ID)
 		);
 		welcomeMessage.isTrusted = { enabledCommands: [HERMES_CONNECT_COMMAND_ID] };
@@ -684,20 +829,23 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				return {
 					name: localize('hermes.statusName', "Hermes Agent"),
 					text: `$(sparkle) Hermes`,
-					tooltip: localize('hermes.statusConnectedTooltip', "Hermes Connected ({0}) — Click to change URL", this.hermesService.gatewayUrl),
+					ariaLabel: localize('hermes.statusConnectedTooltip', "Hermes Connected ({0}) — Click to change URL", redactGatewayUrl(this.hermesService.gatewayUrl)),
+					tooltip: localize('hermes.statusConnectedTooltip', "Hermes Connected ({0}) — Click to change URL", redactGatewayUrl(this.hermesService.gatewayUrl)),
 					command: HERMES_CONNECT_COMMAND_ID,
 				};
 			case HermesConnectionState.Connecting:
 				return {
 					name: localize('hermes.statusName', "Hermes Agent"),
 					text: `$(loading~spin) Hermes`,
-					tooltip: localize('hermes.statusConnectingTooltip', "Connecting to Hermes ({0})...", this.hermesService.gatewayUrl),
+					ariaLabel: localize('hermes.statusConnectingTooltip', "Connecting to Hermes ({0})...", redactGatewayUrl(this.hermesService.gatewayUrl)),
+					tooltip: localize('hermes.statusConnectingTooltip', "Connecting to Hermes ({0})...", redactGatewayUrl(this.hermesService.gatewayUrl)),
 					command: HERMES_CONNECT_COMMAND_ID,
 				};
 			case HermesConnectionState.Error:
 				return {
 					name: localize('hermes.statusName', "Hermes Agent"),
 					text: `$(warning) Hermes`,
+					ariaLabel: localize('hermes.statusErrorTooltip', "Hermes Connection Error: {0} — Click to connect", this.hermesService.lastError ?? 'Unknown error'),
 					tooltip: localize('hermes.statusErrorTooltip', "Hermes Connection Error: {0} — Click to connect", this.hermesService.lastError ?? 'Unknown error'),
 					command: HERMES_CONNECT_COMMAND_ID,
 				};
@@ -705,6 +853,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				return {
 					name: localize('hermes.statusName', "Hermes Agent"),
 					text: `$(plug) Hermes`,
+					ariaLabel: localize('hermes.statusDisconnectedTooltip', "Hermes Standalone Mode — Click to connect Hermes gateway"),
 					tooltip: localize('hermes.statusDisconnectedTooltip', "Hermes Standalone Mode — Click to connect Hermes gateway"),
 					command: HERMES_CONNECT_COMMAND_ID,
 				};
@@ -713,7 +862,14 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 	private registerHermesChatAgent(): void {
 		const agentImpl: IChatAgentImplementation = {
-			invoke: (request, progress, history, token) => this.invokeHermesAgent(request, progress, history, token),
+			invoke: async (request, progress, history, token) => {
+				this._runningTurns++;
+				try {
+					return await this.invokeHermesAgent(request, progress, history, token);
+				} finally {
+					this._runningTurns--;
+				}
+			},
 		};
 
 		this._register(this.chatAgentService.registerDynamicAgent(
@@ -750,9 +906,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				isAuthRequired: /without signing in|sign in|\/login/i.test(request.message),
 				isRateLimit: /allowance|rate.?limit|refreshes/i.test(request.message),
 				message: 'That text is a provider error notice, not a development task. Use the options below to sign in, switch models, or retry your last task.',
-			});
+			}, request.sessionResource);
 			return {};
 		}
+		// A new request replaces this chat's failed task, so that Retry never re-sends an older one
+		this._failedTasks.delete(request.sessionResource.toString());
 
 		// Standalone IDE Mode: when Hermes gateway isn't connected, stream directly via the built-in Hermes model bridge
 		if (this.hermesService.connectionState !== HermesConnectionState.Connected) {
@@ -774,8 +932,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		await this.syncBridgeToHermes(request.userSelectedModelId, sessionId).catch(() => undefined);
 
 		const startedAt = Date.now();
+		// Set once the turn below is running: Stop in the Activity view ends the chat turn too
+		let stopTurn: (() => void) | undefined;
 		const taskId = this.activityService.startTask(request.message, 'hermes-agent', () => {
 			this.hermesService.interruptSession(sessionId).catch(() => undefined);
+			stopTurn?.();
 		}, sessionKey);
 		this.viewsService.openView(HERMES_ACTIVITY_VIEW_ID, false).catch(() => undefined);
 
@@ -813,7 +974,11 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 
 		const fileEditToolNames = new Set(['write_file', 'patch', 'edit_file', 'create_file', 'append_file', 'delete_file', 'patch_file', 'apply_patch']);
 		const readOnlyToolNames = new Set(['read_file', 'list_dir', 'search_files', 'web_search', 'web_extract', 'skill_view', 'skills_list', 'clarify', 'session_search', 'memory']);
-		const executionMode = this.getExecutionMode();
+		// Hermes Agent runs its own tools, so Ask mode is enforced by undoing file changes (Read-Only Mode)
+		// and by telling the agent not to make any
+		const askMode = this.getRequestModeKind(request) === ChatModeKind.Ask;
+		const executionMode: HermesExecutionMode = askMode ? 'readOnly' : this.getExecutionMode();
+		const promptText = `${askMode ? '[Ask mode: answer the question only. Do not change files or run commands that change anything; if changes are needed, describe them and tell the user to switch to Agent mode.]\n\n' : ''}${request.message}${await this.buildAttachedContext(request)}`;
 		const bridgeService = this.bridgeService;
 		// Hermes Agent runs its tools itself and writes straight to the workspace. Comparing the workspace with
 		// a snapshot from the start of the turn lists what the tools changed for review (Review Mode), or
@@ -850,6 +1015,8 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			}
 			const snapshotId = await workspaceSnapshotPromise;
 			if (snapshotId && bridgeService) {
+				// Changes the user saved meanwhile are not the agent's
+				await this._userChangeRefresh;
 				const changes = await bridgeService.diffWorkspaceSnapshot(snapshotId, executionMode === 'readOnly');
 				if (executionMode === 'readOnly') {
 					if (changes.length > 0) {
@@ -922,11 +1089,15 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					}
 					this.activityService.completeTask(taskId, status, summary);
 					turnStore.dispose();
-					changeCapture
-						.then(() => workspaceSnapshotPromise)
-						.then(snapshotId => snapshotId ? bridgeService?.disposeWorkspaceSnapshot(snapshotId) : undefined)
-						.catch(() => undefined);
-					resolve(result);
+					// One last capture picks up writes made after the last tool event (or when the turn ended
+					// early), so that they are listed for review or undone in Read-Only Mode
+					const finalCapture = changeCapture.then(() => captureToolChanges(undefined)).catch(() => undefined);
+					Promise.race([finalCapture, timeout(10_000)]).finally(() => {
+						workspaceSnapshotPromise
+							.then(snapshotId => snapshotId ? bridgeService?.disposeWorkspaceSnapshot(snapshotId) : undefined)
+							.catch(() => undefined);
+						resolve(result);
+					});
 				}
 			};
 
@@ -935,12 +1106,14 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					clearTimeout(inactivityTimer);
 					inactivityTimer = undefined;
 				}
-				if (awaitingUserInputCount > 0) {
+				if (awaitingUserInputCount > 0 || finished) {
 					return;
 				}
 				inactivityTimer = setTimeout(() => {
 					const msg = localize('hermes.turnTimeout', "Hermes timed out waiting for a final response (120s inactivity). Please retry.");
 					progress([{ kind: 'warning', content: new MarkdownString(msg), isError: true }]);
+					// Stop the agent too, so that it does not go on changing files after the turn has ended
+					this.hermesService.interruptSession(sessionId).catch(() => undefined);
 					finish({}, 'failed', msg);
 				}, 120_000);
 			};
@@ -961,6 +1134,23 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			turnStore.add(token.onCancellationRequested(() => {
 				this.hermesService.interruptSession(sessionId).catch(() => undefined);
 				finish({}, 'cancelled', 'Cancelled by user');
+			}));
+			stopTurn = () => finish({}, 'cancelled', 'Stopped by user');
+
+			// The agent cannot answer once the gateway connection is gone: end the turn now
+			// instead of waiting for the inactivity timeout (or forever, while a question is open)
+			turnStore.add(this.hermesService.onDidChangeConnectionState(state => {
+				// A reconnect also ends the turn: the gateway session is not carried over to the new connection
+				if (state === HermesConnectionState.Connected || finished) {
+					return;
+				}
+				const reason = this.hermesService.lastError;
+				const msg = reason
+					? localize('hermes.turnDisconnectedReason', "The connection to the Hermes gateway was lost ({0}), so this turn stopped. Reconnect and retry.", reason)
+					: localize('hermes.turnDisconnected', "The connection to the Hermes gateway was lost, so this turn stopped. Reconnect and retry.");
+				progress([{ kind: 'warning', content: new MarkdownString(msg), isError: true }]);
+				this.rememberFailedTask(request, request.userSelectedModelId);
+				finish({}, 'failed', msg);
 			}));
 
 			turnStore.add(this.hermesService.onDidReceiveServerRequest(req => {
@@ -1382,9 +1572,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					}
 					case 'error': {
 						const errMsg = String(ev.payload.message ?? 'Unknown Hermes error');
-						this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId: request.userSelectedModelId };
+						this.rememberFailedTask(request, request.userSelectedModelId);
 						const classified = classifyClientProviderError(errMsg);
-						this.emitProviderErrorRecovery(progress, classified);
+						this.emitProviderErrorRecovery(progress, classified, request.sessionResource);
 						finish({}, 'failed', classified.message);
 						break;
 					}
@@ -1394,9 +1584,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						void changeCapture.then(() => {
 							if (statusStr === 'failed' || errStr) {
 								const errMsg = errStr || localize('hermes.completeFailed', "Hermes agent failed to generate a response.");
-								this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId: request.userSelectedModelId };
+								this.rememberFailedTask(request, request.userSelectedModelId);
 								const classified = classifyClientProviderError(errMsg);
-								this.emitProviderErrorRecovery(progress, classified);
+								this.emitProviderErrorRecovery(progress, classified, request.sessionResource);
 								finish({}, 'failed', classified.message);
 								return;
 							}
@@ -1437,7 +1627,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				}
 			}));
 
-			this.hermesService.submitPrompt(sessionId, request.message).catch(err => {
+			this.hermesService.submitPrompt(sessionId, promptText).catch(err => {
 				const errMsg = err instanceof Error ? err.message : String(err);
 				progress([{ kind: 'warning', content: new MarkdownString(errMsg), isError: true }]);
 				finish({}, 'failed', errMsg);
@@ -1497,9 +1687,17 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, true);
 		}
 
-		const executionMode = this.getExecutionMode();
+		// Ask mode answers questions: the model only gets the tools that read the workspace
+		const askMode = this.getRequestModeKind(request) === ChatModeKind.Ask;
+		const executionMode: HermesExecutionMode = askMode ? 'readOnly' : this.getExecutionMode();
+		const toolDefinitions = askMode ? HERMES_WORKSPACE_READ_TOOLS : HERMES_WORKSPACE_TOOLS;
+		const toolSchemas = askMode ? HERMES_WORKSPACE_READ_TOOL_SCHEMAS : HERMES_WORKSPACE_TOOL_SCHEMAS;
 		const ctxStepId = this.activityService.addStep(taskId, 'inspect', localize('hermes.activity.workspace', "Analyzing workspace structure"));
-		const systemPrompt = await buildWorkspaceSystemPrompt(this.workspaceContextService, this.fileService, executionMode);
+		const workspacePrompt = await buildWorkspaceSystemPrompt(this.workspaceContextService, this.fileService, executionMode);
+		const systemPrompt = askMode
+			? `${workspacePrompt}\n\nASK MODE: the user is asking a question. Answer it. Only list_dir, read_file and search_files are available in this mode: do not change files or run commands. If the request needs changes, explain them and tell the user to switch to Agent mode.`
+			: workspacePrompt;
+		const attachedContext = await this.buildAttachedContext(request);
 		this.activityService.completeStep(taskId, ctxStepId);
 		if (usePlan) {
 			this.updatePlanStepState(taskId, planSteps, 'plan-analyze', 'completed');
@@ -1511,7 +1709,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			role: ChatMessageRole.System,
 			content: [{
 				type: 'text',
-				value: useTextTools ? `${systemPrompt}\n\n${buildHermesTextToolInstructions(HERMES_WORKSPACE_TOOL_SCHEMAS)}` : systemPrompt,
+				value: useTextTools ? `${systemPrompt}\n\n${buildHermesTextToolInstructions(toolSchemas)}` : systemPrompt,
 			}],
 		});
 		const messages: IChatMessage[] = [
@@ -1529,7 +1727,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 					}]
 				},
 			]),
-			{ role: ChatMessageRole.User, content: [{ type: 'text' as const, value: request.message }] },
+			{ role: ChatMessageRole.User, content: [{ type: 'text' as const, value: `${request.message}${attachedContext}` }] },
 		];
 
 		let taskOutcome: 'completed' | 'failed' | 'cancelled' = 'completed';
@@ -1600,7 +1798,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 						modelId,
 						undefined,
 						messages,
-						useTextTools ? {} : { tools: HERMES_WORKSPACE_TOOLS },
+						useTextTools ? {} : { tools: toolDefinitions },
 						linkedCts.token
 					);
 					for await (const part of response.stream) {
@@ -1699,6 +1897,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 							activityService: this.activityService,
 							taskId,
 							executionMode,
+							readToolsOnly: askMode,
 							requestApproval: async req => {
 								if (usePlan) {
 									this.updatePlanStepState(taskId, planSteps, 'plan-implement', 'approval_required', req.title);
@@ -1784,7 +1983,9 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				syncLiveMultiDiff();
 			}
 
-			if (totalResponseChars === 0 || (usePlan && changedForTask.length > 0)) {
+			// Judge an empty reply before the summary is added, since the summary itself is output
+			const producedNothing = totalResponseChars === 0 && changedForTask.length === 0 && executedCommands.length === 0 && taskOutcome !== 'cancelled';
+			if (!producedNothing && (totalResponseChars === 0 || (usePlan && changedForTask.length > 0))) {
 				const summaryMd = this.buildFinalTaskSummaryMarkdown({
 					taskOutcome,
 					elapsedMs: Date.now() - startedAt,
@@ -1801,24 +2002,26 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 				}
 			}
 
-			if (totalResponseChars === 0) {
+			if (producedNothing) {
 				const fallbackMsg = localize('hermes.emptyStandaloneReply', "Hermes finished processing without generating a response. Please retry.");
 				progress([{ kind: 'warning', content: new MarkdownString(fallbackMsg), isError: true }]);
 				taskOutcome = 'failed';
 				taskSummary = fallbackMsg;
 			}
 		} catch (err) {
+			// Stop is not an error: no error message, sign-in or retry links
+			const cancelled = linkedCts.token.isCancellationRequested;
 			const classified = classifyClientProviderError(err);
-			taskOutcome = linkedCts.token.isCancellationRequested ? 'cancelled' : 'failed';
-			taskSummary = classified.message;
-			if (!linkedCts.token.isCancellationRequested) {
-				this._lastFailedTask = { message: request.message, sessionResource: request.sessionResource, modelId };
-			}
+			taskOutcome = cancelled ? 'cancelled' : 'failed';
+			taskSummary = cancelled ? 'Stopped by user' : classified.message;
 			if (usePlan) {
-				this.updatePlanStepState(taskId, planSteps, 'plan-verify', 'failed', classified.message);
+				this.updatePlanStepState(taskId, planSteps, 'plan-verify', 'failed', taskSummary);
 				this.emitTaskPlanProgress(progress, taskId, planSteps, startedAt, false);
 			}
-			this.emitProviderErrorRecovery(progress, classified);
+			if (!cancelled) {
+				this.rememberFailedTask(request, modelId);
+				this.emitProviderErrorRecovery(progress, classified, request.sessionResource);
+			}
 		} finally {
 			this.activityService.completeTask(taskId, taskOutcome, taskSummary);
 			linkedCts.dispose();
@@ -2001,10 +2204,20 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		}
 	}
 
+	private rememberFailedTask(request: IChatAgentRequest, modelId: string | undefined): void {
+		const key = request.sessionResource.toString();
+		this._failedTasks.delete(key);
+		this._failedTasks.set(key, { message: request.message, sessionResource: request.sessionResource, modelId });
+	}
+
 	private emitProviderErrorRecovery(
 		progress: (parts: IChatProgress[]) => void,
 		classified: { isAuthRequired: boolean; isRateLimit: boolean; message: string },
+		sessionResource: URI,
 	): void {
+		// The links name their chat, so that they act on this chat's task even when clicked later
+		const sessionKey = sessionResource.toString();
+		const commandArgs = encodeURIComponent(JSON.stringify([sessionKey]));
 		const pendingCount = this.activityService.getPendingFileChanges().length;
 		const preservedNote = pendingCount > 0
 			? `\n\n> ${pendingCount} file change${pendingCount === 1 ? ' is' : 's are'} waiting for review in the **Files with changes** panel.`
@@ -2013,10 +2226,10 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		if (classified.isAuthRequired) {
 			actions.push(`[🔑 Sign In / Configure API Key](command:${HERMES_CONFIGURE_API_KEY_COMMAND_ID})`);
 		}
-		if (this._lastFailedTask) {
-			actions.push(`[↻ Retry Task](command:${HERMES_RETRY_LAST_TASK_COMMAND_ID})`);
+		if (this._failedTasks.has(sessionKey)) {
+			actions.push(`[↻ Retry Task](command:${HERMES_RETRY_LAST_TASK_COMMAND_ID}?${commandArgs})`);
 		}
-		actions.push(`[⇄ Switch Model](command:${HERMES_SWITCH_MODEL_COMMAND_ID})`);
+		actions.push(`[⇄ Switch Model](command:${HERMES_SWITCH_MODEL_COMMAND_ID}?${commandArgs})`);
 		actions.push(`[🔌 Configure Provider](command:${HERMES_CONNECT_LLM_PROVIDER_COMMAND_ID})`);
 		if (!classified.isAuthRequired) {
 			actions.push(`[🔑 Configure API Key](command:${HERMES_CONFIGURE_API_KEY_COMMAND_ID})`);
@@ -2036,7 +2249,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 	}
 
 	private async configureModelApiKey(): Promise<void> {
-		const current = this.configurationService.getValue<string>(HermesConfiguration.ModelApiKey) || '';
+		const current = await readHermesSecret(HermesSecretKey.ModelApiKey, this.secretStorageService, this.configurationService);
 		const entered = await this.quickInputService.input({
 			title: localize('hermes.apiKeyTitle', "Hermes Model Provider Sign In / API Key"),
 			prompt: localize('hermes.apiKeyPrompt', "Enter your Hermes / OpenCode / Kilo API key for authenticated access (leave empty to use anonymous free tier)"),
@@ -2048,7 +2261,7 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		if (entered === undefined) {
 			return;
 		}
-		await this.configurationService.updateValue(HermesConfiguration.ModelApiKey, entered.trim(), ConfigurationTarget.USER);
+		await writeHermesSecret(HermesSecretKey.ModelApiKey, entered, this.secretStorageService, this.configurationService);
 		await this.syncBridgeConfig();
 		await this.bridgeService?.listModels(true).catch(() => undefined);
 		this.notificationService.info(
@@ -2058,16 +2271,28 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 		);
 	}
 
-	private async retryLastFailedTask(): Promise<void> {
-		if (!this._lastFailedTask) {
-			this.notificationService.info(localize('hermes.noFailedTask', "No failed Hermes task is available to retry."));
+	private async retryLastFailedTask(sessionKey?: string): Promise<void> {
+		// From the Command Palette: the most recent failure in any chat
+		const key = sessionKey ?? [...this._failedTasks.keys()].at(-1);
+		const task = key ? this._failedTasks.get(key) : undefined;
+		if (!key || !task) {
+			this.notificationService.info(sessionKey
+				? localize('hermes.noFailedTaskInChat', "This chat has no failed Hermes task to retry. A newer request in the chat replaced it, or it was already retried.")
+				: localize('hermes.noFailedTask', "No failed Hermes task is available to retry."));
 			return;
 		}
-		const { message, sessionResource } = this._lastFailedTask;
-		await this.chatService.sendRequest(sessionResource, message);
+		this._failedTasks.delete(key);
+		try {
+			// With the model chosen in Switch Model, if any
+			await this.chatService.sendRequest(task.sessionResource, task.message, task.modelId ? { userSelectedModelId: task.modelId } : undefined);
+		} catch (err) {
+			this._failedTasks.set(key, task);
+			this.notificationService.error(localize('hermes.retryFailed', "Could not retry the Hermes task: {0}", err instanceof Error ? err.message : String(err)));
+		}
 	}
 
-	private async switchHermesModel(): Promise<void> {
+	private async switchHermesModel(sessionKey?: string): Promise<void> {
+		const failedTask = sessionKey ? this._failedTasks.get(sessionKey) : undefined;
 		const models = (await this.bridgeService?.listModels(false).catch(() => [])) ?? [];
 		const currentEngine = this.configurationService.getValue<HermesModelEngine>(HermesConfiguration.ModelEngine) ?? 'secondary';
 		const engineLabel = currentEngine === 'secondary' ? 'Primary (Kilo / OpenRouter)' : 'Secondary (OpenCode)';
@@ -2094,14 +2319,25 @@ export class HermesContribution extends Disposable implements IWorkbenchContribu
 			const next: HermesModelEngine = currentEngine === 'primary' ? 'secondary' : 'primary';
 			await this.configurationService.updateValue(HermesConfiguration.ModelEngine, next, ConfigurationTarget.USER);
 			await this.syncBridgeConfig();
-			this.notificationService.info(localize('hermes.engineSwitched', "Switched Hermes model engine to {0}.", next));
-		} else if (picked.modelId) {
-			if (this.hermesService.connectionState === HermesConnectionState.Connected) {
-				const activeKey = this._lastFailedTask?.sessionResource.toString();
-				const activeGatewaySessionId = activeKey ? this._gatewaySessionsByResource.get(activeKey) : undefined;
-				await this.syncBridgeToHermes(`${HERMES_VENDOR_ID}/${picked.modelId}`, activeGatewaySessionId);
+			if (failedTask) {
+				// The failed model belongs to the other engine: the retry uses the new engine's default model
+				failedTask.modelId = undefined;
 			}
-			this.notificationService.info(localize('hermes.modelSelectedInfo', "Selected {0}. Click Retry Task or select it in the Chat model picker.", picked.label));
+			this.notificationService.info(failedTask
+				? localize('hermes.engineSwitchedRetry', "Switched Hermes model engine to {0}. Click Retry Task to run the task again with it.", next)
+				: localize('hermes.engineSwitched', "Switched Hermes model engine to {0}.", next));
+		} else if (picked.modelId) {
+			const modelIdentifier = `${HERMES_VENDOR_ID}/${picked.modelId}`;
+			if (this.hermesService.connectionState === HermesConnectionState.Connected && sessionKey) {
+				const gatewaySessionId = this._gatewaySessionsByResource.get(sessionKey);
+				await this.syncBridgeToHermes(modelIdentifier, gatewaySessionId).catch(() => undefined);
+			}
+			if (failedTask) {
+				failedTask.modelId = modelIdentifier;
+			}
+			this.notificationService.info(failedTask
+				? localize('hermes.modelSelectedRetry', "Selected {0}. Click Retry Task to run the task again with it.", picked.label)
+				: localize('hermes.modelSelectedInfo', "Selected {0}. Select it in the chat model picker to use it for new requests.", picked.label));
 		}
 	}
 

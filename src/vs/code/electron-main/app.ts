@@ -1453,7 +1453,8 @@ export class CodeApplication extends Disposable {
 		mainProcessElectronServer.registerChannel('encryption', encryptionChannel);
 
 		// Hermes Model Bridge
-		const hermesBridgeChannel = ProxyChannel.fromService(accessor.get(IInstantiationService).createInstance(HermesBridgeMainService), disposables);
+		const hermesBridgeMainService = disposables.add(accessor.get(IInstantiationService).createInstance(HermesBridgeMainService));
+		const hermesBridgeChannel = ProxyChannel.fromService(hermesBridgeMainService, disposables);
 		mainProcessElectronServer.registerChannel(HERMES_BRIDGE_CHANNEL_NAME, hermesBridgeChannel);
 
 		// Browser View

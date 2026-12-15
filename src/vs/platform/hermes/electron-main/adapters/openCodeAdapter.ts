@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import type * as http from 'http';
 import * as os from 'os';
@@ -11,9 +11,31 @@ import * as path from 'path';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { HermesModelEngine, IHermesBridgeError, IHermesBridgeModel } from '../../common/hermesBridge.js';
 import { buildHermesTextToolInstructions, formatHermesTextToolCall, HERMES_TOOL_TRUNCATED_KEY, parseHermesTextToolCalls, parseLenientJson, toHermesToolSchemas } from '../../common/hermesToolProtocol.js';
-import { classifyProviderError, forwardOpenAICompatibleRequest, getRetryDelayMs, IBridgeAdapter, IBridgeForwardOptions, isTransientStatus, sanitizeModelDisplayName } from './bridgeAdapter.js';
+import { classifyProviderError, forwardOpenAICompatibleRequest, getRetryDelayMs, IBridgeAdapter, IBridgeForwardOptions, IBridgeForwardResult, isClientGone, isTransientStatus, sanitizeModelDisplayName } from './bridgeAdapter.js';
 
 const OPENCODE_CLOUD_URL = 'https://opencode.ai/zen/v1';
+
+/** Longest engine retry a request waits for before it is reported as a rate limit. */
+const MAX_ENGINE_RETRY_WAIT_MS = 20_000;
+const ENGINE_STATUS_POLL_MS = 1_500;
+
+/**
+ * Response of the local engine to a session message.
+ */
+interface IEngineResponse {
+	readonly status: number;
+	readonly text: string;
+	readonly retryAfter?: string;
+}
+
+/**
+ * A retry the local engine has scheduled for a session, as reported by `/session/status`.
+ */
+interface IEngineSessionRetry {
+	readonly message: string;
+	readonly reason?: string;
+	readonly waitMs: number;
+}
 
 interface IOpenAIChatMessage {
 	readonly role?: string;
@@ -28,6 +50,22 @@ interface IOpenAIToolCallDelta {
 	readonly id: string;
 	readonly type: 'function';
 	readonly function: { readonly name: string; readonly arguments: string };
+}
+
+/**
+ * Returns the `error.message` of a JSON error body, or the text itself when it has none.
+ */
+function errorMessageOf(text: string): string {
+	try {
+		const parsed = JSON.parse(text) as { error?: { message?: unknown }; message?: unknown } | null;
+		const message = parsed?.error?.message ?? parsed?.message;
+		if (typeof message === 'string' && message.trim()) {
+			return message;
+		}
+	} catch {
+		// not JSON
+	}
+	return text;
 }
 
 /**
@@ -62,13 +100,16 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 	private _proc: ChildProcess | undefined;
 	private _serveUrl: string | undefined;
 	private _startPromise: Promise<string> | undefined;
+	private _disposed = false;
 
-	private getOpencodeBinary(): string {
+	private async getOpencodeBinary(): Promise<string> {
 		const isWin = process.platform === 'win32';
 		const bundledName = isWin ? 'hermes-engine.exe' : 'hermes-engine';
-		if (process.resourcesPath) {
-			const bundled = path.join(process.resourcesPath, 'bin', bundledName);
-			if (fs.existsSync(bundled)) {
+		// Set by Electron to the app's resources folder
+		const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+		if (resourcesPath) {
+			const bundled = path.join(resourcesPath, 'bin', bundledName);
+			if (await fileExists(bundled)) {
 				return bundled;
 			}
 		}
@@ -79,14 +120,14 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				path.join(os.homedir(), '.npm-global', 'bin', 'opencode.cmd'),
 			].filter(Boolean);
 			for (const candidate of candidates) {
-				if (fs.existsSync(candidate)) {
+				if (await fileExists(candidate)) {
 					return candidate;
 				}
 			}
 			return 'opencode';
 		}
 		const npmGlobalBin = path.join(os.homedir(), '.npm-global', 'bin', 'opencode');
-		return fs.existsSync(npmGlobalBin) ? npmGlobalBin : 'opencode';
+		return await fileExists(npmGlobalBin) ? npmGlobalBin : 'opencode';
 	}
 
 	private getEngineDataDir(): string {
@@ -94,6 +135,9 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 	}
 
 	private async ensureServeRunning(): Promise<string> {
+		if (this._disposed) {
+			throw new Error('The local Hermes engine has been shut down.');
+		}
 		if (this._serveUrl && this._proc && !this._proc.killed) {
 			return this._serveUrl;
 		}
@@ -107,12 +151,10 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 			} catch (err) {
 				this._startPromise = undefined;
 				const msg = err instanceof Error ? err.message : String(err);
-				if (/Database is not empty|no session table|SQLITE/i.test(msg)) {
-					try {
-						fs.rmSync(this.getEngineDataDir(), { recursive: true, force: true });
-					} catch {
-						// ignore cleanup failure
-					}
+				// Only a broken or incompatible engine database is reset: a passing SQLite message in the
+				// engine's log (for example "database is locked") must not delete the user's engine data
+				if (/Database is not empty|no session table|SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(msg)) {
+					await fs.promises.rm(this.getEngineDataDir(), { recursive: true, force: true }).catch(() => undefined);
 					return await this.spawnServe();
 				}
 				throw err;
@@ -122,15 +164,20 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 		return this._startPromise;
 	}
 
-	private spawnServe(): Promise<string> {
+	private async spawnServe(): Promise<string> {
+		const bin = await this.getOpencodeBinary();
+		const dataDir = this.getEngineDataDir();
+		await fs.promises.mkdir(dataDir, { recursive: true });
+		if (this._disposed) {
+			throw new Error('The local Hermes engine has been shut down.');
+		}
 		return new Promise<string>((resolve, reject) => {
-			const bin = this.getOpencodeBinary();
-			const dataDir = this.getEngineDataDir();
-			fs.mkdirSync(dataDir, { recursive: true });
 
 			const env: NodeJS.ProcessEnv = { ...process.env };
 			const pathKey = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
-			env[pathKey] = `${path.dirname(bin)}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}${env[pathKey] ?? ''}`;
+			// Only absolute folders are added: a bare command name would put the current folder (".") first on PATH
+			const extraDirs = [path.isAbsolute(bin) ? path.dirname(bin) : undefined, path.dirname(process.execPath)].filter(dir => !!dir);
+			env[pathKey] = [...extraDirs, env[pathKey] ?? ''].join(path.delimiter);
 			env['XDG_DATA_HOME'] = dataDir;
 			env['XDG_STATE_HOME'] = dataDir;
 			env['XDG_CACHE_HOME'] = dataDir;
@@ -144,6 +191,11 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 			});
 			this._proc = proc;
 
+			// Stop the engine with the app even when the adapter is not disposed first.
+			const killOnExit = () => killEngineProcess(proc);
+			process.once('exit', killOnExit);
+			proc.once('exit', () => process.removeListener('exit', killOnExit));
+
 			let settled = false;
 			let recentLogs = '';
 			const cleanLog = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
@@ -152,11 +204,7 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				if (!settled) {
 					settled = true;
 					this._startPromise = undefined;
-					try {
-						proc.kill();
-					} catch {
-						// ignore
-					}
+					killEngineProcess(proc);
 					const cleaned = cleanLog(recentLogs);
 					const detail = cleaned ? `: ${cleaned.slice(-300)}` : '';
 					reject(new Error(`Timed out starting local Hermes engine runtime${detail}`));
@@ -171,7 +219,7 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 					settled = true;
 					clearTimeout(timeout);
 					this._serveUrl = match[0];
-					resolve(this._serveUrl);
+					resolve(match[0]);
 				}
 			};
 
@@ -279,18 +327,18 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 		res: http.ServerResponse,
 		onError: (err: IHermesBridgeError) => void,
 		options?: IBridgeForwardOptions
-	): Promise<void> {
+	): Promise<IBridgeForwardResult | void> {
 		// If user explicitly provided an API key, forward directly to cloud endpoint
 		if (apiKey) {
-			await forwardOpenAICompatibleRequest(
+			return forwardOpenAICompatibleRequest(
 				`${OPENCODE_CLOUD_URL}/chat/completions`,
 				{ Authorization: `Bearer ${apiKey}` },
 				body,
 				this.engine,
 				res,
-				onError
+				onError,
+				options
 			);
-			return;
 		}
 
 		const isStream = body.stream === true;
@@ -312,6 +360,8 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 		const nonSystemMessages = messages.filter(m => m.role !== 'system');
 		const promptText = this.formatMessagesAsPrompt(nonSystemMessages, emulateTools);
 
+		// Each request gets its own engine session, deleted afterwards so that conversations are not kept on disk
+		let createdSession: { readonly serveUrl: string; readonly id: string } | undefined;
 		try {
 			const serveUrl = await this.ensureServeRunning();
 			const sessResp = await fetch(`${serveUrl}/session`, {
@@ -323,85 +373,44 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				throw new Error(`Session create failed (${sessResp.status})`);
 			}
 			const sess = await sessResp.json() as { id: string };
+			createdSession = { serveUrl, id: sess.id };
 
-			let msgResp: Response | undefined;
-			let lastErrText = '';
-			let lastStatus = 502;
-			for (let attempt = 0; attempt <= 2; attempt++) {
-				msgResp = await fetch(`${serveUrl}/session/${sess.id}/message`, {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						model: { providerID: 'opencode', modelID: modelId },
-						system: systemPrompt,
-						tools: { bash: false, edit: false, write: false, patch: false, multiedit: false, read: false, glob: false, grep: false, list: false },
-						parts: [{ type: 'text', text: promptText }],
-					}),
-				});
-				if (msgResp.ok) {
+			const messageBody = JSON.stringify({
+				model: { providerID: 'opencode', modelID: modelId },
+				system: systemPrompt,
+				tools: { bash: false, edit: false, write: false, patch: false, multiedit: false, read: false, glob: false, grep: false, list: false },
+				parts: [{ type: 'text', text: promptText }],
+			});
+			let msgResp: IEngineResponse | undefined;
+			const maxAttempts = Math.max(0, options?.maxRetries ?? 2);
+			for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+				msgResp = await this.postSessionMessage(serveUrl, sess.id, modelId, messageBody, res);
+				if (msgResp.status >= 200 && msgResp.status < 300) {
 					break;
 				}
-				lastStatus = msgResp.status;
-				lastErrText = await msgResp.text().catch(() => msgResp?.statusText ?? 'Upstream error');
-				const classified = classifyProviderError(lastStatus, lastErrText);
-				if (isTransientStatus(lastStatus) && !classified.isAuthRequired && attempt < 2) {
-					await new Promise(r => setTimeout(r, getRetryDelayMs(attempt, msgResp!.headers.get('retry-after'))));
+				const classified = classifyProviderError(msgResp.status, msgResp.text);
+				// A rate limit is reported at once so the bridge can switch to another model
+				if (isTransientStatus(msgResp.status) && !classified.isRateLimit && !classified.isAuthRequired && attempt < maxAttempts && !isClientGone(res)) {
+					await new Promise(r => setTimeout(r, getRetryDelayMs(attempt, msgResp?.retryAfter ?? null)));
 					continue;
 				}
 				break;
 			}
 
-			if (!msgResp || !msgResp.ok) {
-				const classified = classifyProviderError(lastStatus, lastErrText || 'Provider request failed');
-				onError({
-					engine: this.engine,
-					code: lastStatus,
-					message: classified.cleanMessage,
-					isRateLimit: classified.isRateLimit,
-					isAuthRequired: classified.isAuthRequired,
-					errorType: classified.errorType,
-				});
-				res.writeHead(lastStatus, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({
-					error: {
-						message: classified.cleanMessage,
-						code: lastStatus,
-						type: classified.errorType,
-						isRateLimit: classified.isRateLimit,
-						isAuthRequired: classified.isAuthRequired,
-					},
-				}));
-				return;
+			if (!msgResp || msgResp.status < 200 || msgResp.status >= 300) {
+				const status = msgResp?.status ?? 502;
+				return this.reportError(status, msgResp?.text || 'Provider request failed', res, onError, options);
 			}
 
-			const msgJson = await msgResp.json() as { error?: { message?: string; code?: number }; parts?: Array<{ type?: string; text?: string }> };
+			const msgJson = JSON.parse(msgResp.text) as { error?: { message?: string; code?: number }; parts?: Array<{ type?: string; text?: string }> };
 			const replyText = (msgJson.parts ?? [])
 				.filter(p => p.type === 'text' && typeof p.text === 'string')
 				.map(p => p.text!)
 				.join('');
-			const inlineErr = msgJson.error?.message || (!replyText && /allowance|without signing in|\/login|rate.?limit/i.test(JSON.stringify(msgJson)) ? JSON.stringify(msgJson) : '');
+			const inlineErr = msgJson.error?.message || (!replyText && /allowance|without signing in|\/login|rate.?limit|usage.?limit/i.test(JSON.stringify(msgJson)) ? JSON.stringify(msgJson) : '');
 			if (inlineErr) {
 				const errStatus = typeof msgJson.error?.code === 'number' ? msgJson.error.code : 429;
-				const classified = classifyProviderError(errStatus, inlineErr);
-				onError({
-					engine: this.engine,
-					code: errStatus,
-					message: classified.cleanMessage,
-					isRateLimit: classified.isRateLimit,
-					isAuthRequired: classified.isAuthRequired,
-					errorType: classified.errorType,
-				});
-				res.writeHead(errStatus, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({
-					error: {
-						message: classified.cleanMessage,
-						code: errStatus,
-						type: classified.errorType,
-						isRateLimit: classified.isRateLimit,
-						isAuthRequired: classified.isAuthRequired,
-					},
-				}));
-				return;
+				return this.reportError(errStatus, inlineErr, res, onError, options);
 			}
 
 			let contentText = replyText;
@@ -467,13 +476,165 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 				}));
 			}
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			onError({ engine: this.engine, code: 502, message, isRateLimit: false });
-			if (!res.headersSent) {
-				res.writeHead(502, { 'Content-Type': 'application/json' });
+			if (isClientGone(res)) {
+				return;
 			}
-			res.end(JSON.stringify({ error: { message, code: 502 } }));
+			const message = err instanceof Error ? err.message : String(err);
+			if (res.headersSent) {
+				onError({ engine: this.engine, code: 502, message, isRateLimit: false });
+				res.end();
+				return;
+			}
+			return this.reportError(502, message, res, onError, options);
+		} finally {
+			if (createdSession) {
+				this.deleteSession(createdSession.serveUrl, createdSession.id);
+			}
 		}
+	}
+
+	/**
+	 * Reports a failed request. With `deferErrorResponse` the failure is returned so the bridge can
+	 * try another model; otherwise the error is written to the response.
+	 */
+	private reportError(status: number, rawMessage: string, res: http.ServerResponse, onError: (err: IHermesBridgeError) => void, options: IBridgeForwardOptions | undefined): IBridgeForwardResult | void {
+		const classified = classifyProviderError(status, errorMessageOf(rawMessage));
+		const result: IBridgeForwardResult = {
+			ok: false,
+			status,
+			isRateLimit: classified.isRateLimit,
+			isAuthRequired: classified.isAuthRequired,
+			errorType: classified.errorType,
+			message: classified.cleanMessage,
+		};
+		if (options?.deferErrorResponse) {
+			return result;
+		}
+		onError({
+			engine: this.engine,
+			code: status,
+			message: classified.cleanMessage,
+			isRateLimit: classified.isRateLimit,
+			isAuthRequired: classified.isAuthRequired,
+			errorType: classified.errorType,
+		});
+		res.writeHead(status, { 'Content-Type': 'application/json' });
+		res.end(JSON.stringify({
+			error: {
+				message: classified.cleanMessage,
+				code: status,
+				type: classified.errorType,
+				isRateLimit: classified.isRateLimit,
+				isAuthRequired: classified.isAuthRequired,
+			},
+		}));
+	}
+
+	/**
+	 * Sends a message to an engine session and waits for the whole reply.
+	 *
+	 * Node's fetch gives up when response headers take more than five minutes, and the engine sends
+	 * them only once the reply is complete, so a plain request without that limit is used. The engine
+	 * retries rate-limited requests itself and can hold the request open for a long time (the free
+	 * tier limit waits for about an hour); such a retry is reported as a rate limit instead.
+	 * The session is stopped when the client goes away, so the model does not keep generating.
+	 */
+	private async postSessionMessage(serveUrl: string, sessionId: string, modelId: string, body: string, clientResponse: http.ServerResponse): Promise<IEngineResponse> {
+		const { request } = await import('http');
+		return new Promise<IEngineResponse>((resolve, reject) => {
+			let settled = false;
+			let poll: ReturnType<typeof setTimeout> | undefined;
+			const onClientClose = () => {
+				if (isClientGone(clientResponse)) {
+					finish(new Error('The client cancelled the request'));
+					req.destroy();
+					this.abortSession(serveUrl, sessionId);
+				}
+			};
+			const finish = (result: IEngineResponse | Error) => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				clientResponse.off('close', onClientClose);
+				if (poll) {
+					clearTimeout(poll);
+				}
+				if (result instanceof Error) {
+					reject(result);
+				} else {
+					resolve(result);
+				}
+			};
+
+			const req = request(`${serveUrl}/session/${sessionId}/message`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+			}, response => {
+				const chunks: Buffer[] = [];
+				response.on('data', (chunk: Buffer) => chunks.push(chunk));
+				response.on('error', err => finish(err));
+				response.on('end', () => {
+					const retryAfter = response.headers['retry-after'];
+					finish({
+						status: response.statusCode ?? 502,
+						text: Buffer.concat(chunks).toString('utf8'),
+						retryAfter: Array.isArray(retryAfter) ? retryAfter[0] : retryAfter,
+					});
+				});
+			});
+			req.on('error', err => finish(err));
+			req.end(body);
+			clientResponse.once('close', onClientClose);
+			onClientClose();
+
+			const checkStatus = async () => {
+				const retry = await this.getSessionRetry(serveUrl, sessionId);
+				if (settled) {
+					return;
+				}
+				if (retry && (retry.reason === 'free_tier_limit' || retry.waitMs > MAX_ENGINE_RETRY_WAIT_MS)) {
+					const detail = retry.reason === 'free_tier_limit'
+						? `The free usage limit of model "${modelId}" has been reached. Choose another model or try again later.`
+						: `Model "${modelId}" is rate-limited (${retry.message}). Choose another model or try again later.`;
+					finish({ status: 429, text: JSON.stringify({ error: { message: detail, code: 429 } }) });
+					req.destroy();
+					this.abortSession(serveUrl, sessionId);
+					return;
+				}
+				poll = setTimeout(checkStatus, ENGINE_STATUS_POLL_MS);
+			};
+			poll = setTimeout(checkStatus, ENGINE_STATUS_POLL_MS);
+		});
+	}
+
+	private async getSessionRetry(serveUrl: string, sessionId: string): Promise<IEngineSessionRetry | undefined> {
+		try {
+			const response = await fetch(`${serveUrl}/session/status`, { signal: AbortSignal.timeout(5_000) });
+			if (!response.ok) {
+				return undefined;
+			}
+			const statuses = await response.json() as Record<string, { type?: unknown; message?: unknown; next?: unknown; action?: { reason?: unknown } } | undefined>;
+			const status = statuses[sessionId];
+			if (status?.type !== 'retry') {
+				return undefined;
+			}
+			return {
+				message: typeof status.message === 'string' ? status.message : 'retrying',
+				reason: typeof status.action?.reason === 'string' ? status.action.reason : undefined,
+				waitMs: typeof status.next === 'number' ? status.next - Date.now() : 0,
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	private deleteSession(serveUrl: string, sessionId: string): void {
+		fetch(`${serveUrl}/session/${sessionId}`, { method: 'DELETE', signal: AbortSignal.timeout(5_000) }).catch(() => undefined);
+	}
+
+	private abortSession(serveUrl: string, sessionId: string): void {
+		fetch(`${serveUrl}/session/${sessionId}/abort`, { method: 'POST', signal: AbortSignal.timeout(5_000) }).catch(() => undefined);
 	}
 
 	/**
@@ -513,9 +674,42 @@ export class OpenCodeAdapter implements IBridgeAdapter {
 	}
 
 	dispose(): void {
-		if (this._proc && !this._proc.killed) {
-			this._proc.kill();
-			this._proc = undefined;
+		this._disposed = true;
+		const proc = this._proc;
+		this._proc = undefined;
+		this._serveUrl = undefined;
+		this._startPromise = undefined;
+		if (proc) {
+			killEngineProcess(proc);
 		}
+	}
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+	try {
+		await fs.promises.access(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Stops the engine process. On Windows a `.cmd`/`.bat` engine runs under `cmd.exe`, and killing that
+ * leaves the engine running, so the whole process tree is stopped. Synchronous, so that it also
+ * works from a `process.on('exit')` handler.
+ */
+function killEngineProcess(proc: ChildProcess): void {
+	if (proc.exitCode !== null || proc.signalCode !== null) {
+		return;
+	}
+	try {
+		if (process.platform === 'win32' && proc.pid) {
+			spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+		} else {
+			proc.kill();
+		}
+	} catch {
+		// already gone
 	}
 }

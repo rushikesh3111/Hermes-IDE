@@ -6,8 +6,8 @@
 import * as crypto from 'crypto';
 import * as http from 'http';
 import { Disposable } from '../../../base/common/lifecycle.js';
-import { HERMES_WORKBENCH_CLIENT_HEADER, HERMES_WORKBENCH_CLIENT_VALUE, IHermesBridgeError, IHermesBridgeModel } from '../common/hermesBridge.js';
-import { IBridgeAdapter } from './adapters/bridgeAdapter.js';
+import { HERMES_WORKBENCH_CLIENT_HEADER, HERMES_WORKBENCH_CLIENT_VALUE, HermesModelEngine, IHermesBridgeError, IHermesBridgeModel } from '../common/hermesBridge.js';
+import { IBridgeAdapter, isClientGone } from './adapters/bridgeAdapter.js';
 
 // Agent conversations carry whole documents in tool calls and tool results, so a long session that
 // writes a large file easily exceeds a few megabytes. The server only listens for authenticated clients.
@@ -20,11 +20,16 @@ export function isAllowedBridgeOrigin(origin: string | undefined): boolean {
 	if (!origin) {
 		return true;
 	}
-	return origin.startsWith('vscode-file://')
-		|| origin.startsWith('http://127.0.0.1')
-		|| origin.startsWith('http://localhost')
-		|| origin.startsWith('https://127.0.0.1')
-		|| origin.startsWith('https://localhost');
+	if (origin.startsWith('vscode-file://')) {
+		return true;
+	}
+	// Compare the host exactly: a prefix test would also allow hosts such as localhost.example.com
+	try {
+		const { protocol, hostname } = new URL(origin);
+		return (protocol === 'http:' || protocol === 'https:') && (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]');
+	} catch {
+		return false;
+	}
 }
 
 export class HermesBridgeServer extends Disposable {
@@ -37,7 +42,8 @@ export class HermesBridgeServer extends Disposable {
 
 	constructor(
 		private readonly getAdapter: (modelId?: string) => IBridgeAdapter,
-		private readonly getApiKey: () => string | undefined,
+		/** Returns the API key for an engine; a key is only ever sent to the engine it belongs to. */
+		private readonly getApiKey: (engine: HermesModelEngine) => string | undefined,
 		private readonly getCachedModels: () => readonly IHermesBridgeModel[],
 		private readonly onProviderError: (err: IHermesBridgeError) => void,
 		private readonly getExtraAllowedTokens?: () => readonly string[],
@@ -206,9 +212,9 @@ export class HermesBridgeServer extends Disposable {
 				res.setHeader('X-Hermes-Engine', adapter.engine);
 			}
 			const preserveToolTruncationMarkers = req.headers[HERMES_WORKBENCH_CLIENT_HEADER] === HERMES_WORKBENCH_CLIENT_VALUE;
-			const result = await adapter.forwardChatCompletions(parsed, this.getApiKey(), res, this.onProviderError, { deferErrorResponse: true, preserveToolTruncationMarkers });
+			const result = await adapter.forwardChatCompletions(parsed, this.getApiKey(adapter.engine), res, this.onProviderError, { deferErrorResponse: true, preserveToolTruncationMarkers });
 
-			if (result && !result.ok && !res.headersSent) {
+			if (result && !result.ok && !res.headersSent && !isClientGone(res)) {
 				// On transient rate-limit (429), timeout (408), or upstream 5xx (500/502/503/504), fall back to other healthy free models (built-in models only)
 				const isCustomModel = Boolean(requestedModel?.startsWith('custom/'));
 				const shouldFallback = !isCustomModel && (result.isRateLimit || result.status === 408 || result.status === 500 || result.status === 502 || result.status === 503 || result.status === 504);
@@ -240,12 +246,15 @@ export class HermesBridgeServer extends Disposable {
 					});
 
 					for (const candidate of cached.slice(0, 3)) {
+						if (isClientGone(res)) {
+							return;
+						}
 						const fallbackAdapter = this.getAdapter(candidate.id);
 						res.setHeader('X-Hermes-Model', candidate.id);
 						res.setHeader('X-Hermes-Engine', fallbackAdapter.engine);
 						const fbResult = await fallbackAdapter.forwardChatCompletions(
 							{ ...parsed, model: candidate.id },
-							this.getApiKey(),
+							this.getApiKey(fallbackAdapter.engine),
 							res,
 							this.onProviderError,
 							{ deferErrorResponse: true, maxRetries: 1, preserveToolTruncationMarkers }
@@ -259,7 +268,7 @@ export class HermesBridgeServer extends Disposable {
 				}
 
 				const friendlyMessage = finalResult.isRateLimit
-					? `Model provider (${activeModel}) is temporarily rate-limited. Retries and fallback models were exhausted — please wait a few seconds and try again.`
+					? `Model provider (${activeModel}) is rate-limited and no fallback model could answer. ${finalResult.message}`
 					: finalResult.status === 401 || finalResult.status === 403
 						? `Authentication failed for model (${activeModel}): ${finalResult.message}`
 						: finalResult.message;

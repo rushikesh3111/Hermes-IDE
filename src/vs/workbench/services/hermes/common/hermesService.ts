@@ -56,7 +56,11 @@ export interface IHermesService {
 	interruptSession(sessionId: string): Promise<void>;
 	respondServerRequest(id: string | number, result?: unknown, error?: { code: number; message: string }): Promise<void>;
 	configureModelBridge(baseUrl: string, modelId?: string, sessionId?: string): Promise<void>;
-	gatewayHttpRequest<T = unknown>(method: string, path: string, body?: unknown): Promise<T>;
+	/**
+	 * Sends an HTTP request to the gateway. It fails after `timeoutMs`; by default 60 seconds for
+	 * reads (GET, HEAD) and 5 minutes for other methods.
+	 */
+	gatewayHttpRequest<T = unknown>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T>;
 	deleteLocalSkill(name: string): Promise<{ success: boolean; message?: string; error?: string }>;
 }
 

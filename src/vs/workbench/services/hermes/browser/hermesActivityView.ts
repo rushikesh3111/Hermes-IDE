@@ -5,6 +5,7 @@
 
 import * as dom from '../../../../base/browser/dom.js';
 import { Codicon } from '../../../../base/common/codicons.js';
+import { DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { joinPath } from '../../../../base/common/resources.js';
 import { getHermesIconBrowserUri } from './hermesBranding.js';
 import { localize, localize2 } from '../../../../nls.js';
@@ -38,6 +39,12 @@ function formatTime(ts: number): string {
 export class HermesActivityViewPane extends ViewPane {
 	private _listContainer: HTMLElement | undefined;
 	private _phaseBadge: HTMLElement | undefined;
+	private _stopButton: HTMLButtonElement | undefined;
+	/** The task that Stop cancels: the newest task, shown first, while it runs. */
+	private _stopTaskId: string | undefined;
+	/** Listeners of the rendered list, which is rebuilt on every render. */
+	private readonly _renderDisposables = this._register(new DisposableStore());
+	private readonly _scheduledRender = this._register(new MutableDisposable());
 	private readonly _collapsedCards = new Set<string>();
 	private readonly _sideBySideCards = new Set<string>();
 
@@ -58,7 +65,23 @@ export class HermesActivityViewPane extends ViewPane {
 		@IHermesEcosystemService private readonly ecosystemService: IHermesEcosystemService,
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
-		this._register(this.activityService.onDidChangeActivity(() => this.renderActivity()));
+		this._register(this.activityService.onDidChangeActivity(() => this.scheduleRender()));
+		this._register(this.onDidChangeBodyVisibility(visible => {
+			if (visible) {
+				this.scheduleRender();
+			}
+		}));
+	}
+
+	/**
+	 * Renders at the next animation frame, so that a burst of activity updates renders once.
+	 * Nothing is rendered while the view is hidden; it renders when it is shown again.
+	 */
+	private scheduleRender(): void {
+		if (!this._listContainer || !this.isBodyVisible() || this._scheduledRender.value) {
+			return;
+		}
+		this._scheduledRender.value = dom.scheduleAtNextAnimationFrame(dom.getWindow(this._listContainer), () => this.renderActivity());
 	}
 
 	protected override renderBody(container: HTMLElement): void {
@@ -107,9 +130,14 @@ export class HermesActivityViewPane extends ViewPane {
 		buttons.style.display = 'flex';
 		buttons.style.gap = '6px';
 
-		const stopBtn = this.makeButton(buttons, localize('hermesActivityStop', "Stop Task"));
-		this._register(dom.addDisposableListener(stopBtn, dom.EventType.CLICK, () => {
-			this.activityService.cancelActiveTask();
+		this._stopButton = this.makeButton(buttons, localize('hermesActivityStop', "Stop Task"));
+		this._register(dom.addDisposableListener(this._stopButton, dom.EventType.CLICK, () => {
+			// Only the task shown when the button was rendered is stopped, and only once
+			const taskId = this._stopTaskId;
+			this._stopTaskId = undefined;
+			if (taskId) {
+				this.activityService.cancelTask(taskId);
+			}
 		}));
 
 		const clearBtn = this.makeButton(buttons, localize('hermesActivityClear', "Clear History"));
@@ -148,6 +176,20 @@ export class HermesActivityViewPane extends ViewPane {
 	}
 
 	private renderActivity(): void {
+		this._scheduledRender.clear();
+		this._renderDisposables.clear();
+
+		const changes = this.activityService.getPendingChanges();
+		const tasks = this.activityService.getTasks();
+
+		// Tasks are listed newest first; Stop applies to the one at the top
+		this._stopTaskId = tasks[0]?.status === 'running' ? tasks[0].id : undefined;
+		if (this._stopButton) {
+			this._stopButton.disabled = !this._stopTaskId;
+			this._stopButton.style.opacity = this._stopTaskId ? '' : '0.5';
+			this._stopButton.style.cursor = this._stopTaskId ? 'pointer' : 'default';
+		}
+
 		if (this._phaseBadge) {
 			const phase = this.activityService.getCurrentPhase();
 			this._phaseBadge.textContent = phase;
@@ -170,9 +212,6 @@ export class HermesActivityViewPane extends ViewPane {
 			return;
 		}
 		dom.clearNode(this._listContainer);
-
-		const changes = this.activityService.getPendingChanges();
-		const tasks = this.activityService.getTasks();
 
 		if (changes.length === 0 && tasks.length === 0) {
 			const empty = dom.append(this._listContainer, dom.$('div'));
@@ -214,12 +253,12 @@ export class HermesActivityViewPane extends ViewPane {
 			bulkBtns.style.gap = '6px';
 
 			const approveAll = this.makeButton(bulkBtns, localize('hermesApproveAll', "✓ Approve All"), 'approve');
-			this._register(dom.addDisposableListener(approveAll, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(approveAll, dom.EventType.CLICK, () => {
 				this.activityService.approveAllPending().catch(() => undefined);
 			}));
 
 			const rejectAll = this.makeButton(bulkBtns, localize('hermesRejectAll', "✕ Reject All"), 'reject');
-			this._register(dom.addDisposableListener(rejectAll, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(rejectAll, dom.EventType.CLICK, () => {
 				void this.activityService.rejectAllPending();
 			}));
 		}
@@ -256,7 +295,7 @@ export class HermesActivityViewPane extends ViewPane {
 
 		const collapseBtn = this.makeButton(left, isCollapsed ? '▸' : '▾');
 		collapseBtn.style.padding = '1px 5px';
-		this._register(dom.addDisposableListener(collapseBtn, dom.EventType.CLICK, () => {
+		this._renderDisposables.add(dom.addDisposableListener(collapseBtn, dom.EventType.CLICK, () => {
 			if (this._collapsedCards.has(change.id)) {
 				this._collapsedCards.delete(change.id);
 			} else {
@@ -290,7 +329,7 @@ export class HermesActivityViewPane extends ViewPane {
 			fileLink.style.cursor = 'pointer';
 			fileLink.style.color = 'var(--vscode-textLink-foreground, #3794ff)';
 			fileLink.style.textDecoration = 'none';
-			this._register(dom.addDisposableListener(fileLink, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(fileLink, dom.EventType.CLICK, () => {
 				if (change.status === 'pending') {
 					this.editorService.openEditor({
 						original: { resource: buildStagedDiffUri(change.id, 'original', change.filePath) },
@@ -320,7 +359,7 @@ export class HermesActivityViewPane extends ViewPane {
 
 		if (change.operation !== 'command') {
 			const diffEditorBtn = this.makeButton(right, localize('hermesOpenNativeDiff', "Open Diff"));
-			this._register(dom.addDisposableListener(diffEditorBtn, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(diffEditorBtn, dom.EventType.CLICK, () => {
 				this.editorService.openEditor({
 					original: { resource: buildStagedDiffUri(change.id, 'original', change.filePath) },
 					modified: { resource: buildStagedDiffUri(change.id, 'modified', change.renameTo || change.filePath) },
@@ -331,7 +370,7 @@ export class HermesActivityViewPane extends ViewPane {
 
 		if (change.operation !== 'command' && !isCollapsed) {
 			const modeBtn = this.makeButton(right, isSideBySide ? 'Inline' : 'Side-by-Side');
-			this._register(dom.addDisposableListener(modeBtn, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(modeBtn, dom.EventType.CLICK, () => {
 				if (this._sideBySideCards.has(change.id)) {
 					this._sideBySideCards.delete(change.id);
 				} else {
@@ -348,12 +387,12 @@ export class HermesActivityViewPane extends ViewPane {
 					? localize('hermesKeep', "✓ Keep")
 					: localize('hermesApprove', "✓ Approve");
 			const approveBtn = this.makeButton(right, approveLabel, 'approve');
-			this._register(dom.addDisposableListener(approveBtn, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(approveBtn, dom.EventType.CLICK, () => {
 				this.activityService.approveChange(change.id).catch(() => undefined);
 			}));
 
 			const rejectBtn = this.makeButton(right, change.appliedToDisk ? localize('hermesRevert', "✕ Revert") : localize('hermesReject', "✕ Reject"), 'reject');
-			this._register(dom.addDisposableListener(rejectBtn, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(rejectBtn, dom.EventType.CLICK, () => {
 				void this.activityService.rejectChange(change.id);
 			}));
 		} else {
@@ -571,7 +610,7 @@ export class HermesActivityViewPane extends ViewPane {
 				pill.style.cssText = `padding:2px 7px;border-radius:10px;border:1px solid ${color};background:transparent;color:${color};cursor:pointer;font-size:11px;`;
 				pill.textContent = `${u.skillName} (${statusLabel})`;
 				pill.title = u.detail || `Inspect skill ${u.skillName}`;
-				this._register(dom.addDisposableListener(pill, dom.EventType.CLICK, () => {
+				this._renderDisposables.add(dom.addDisposableListener(pill, dom.EventType.CLICK, () => {
 					this.ecosystemService.requestOpenSkill(u.skillName);
 				}));
 			}
@@ -611,7 +650,7 @@ export class HermesActivityViewPane extends ViewPane {
 				if (c.status === 'saved' || c.status === 'updated') {
 					const openBtn = this.makeButton(learnCard, localize('hermes.activity.openSkill', "Open Skill"));
 					openBtn.style.alignSelf = 'flex-start';
-					this._register(dom.addDisposableListener(openBtn, dom.EventType.CLICK, () => {
+					this._renderDisposables.add(dom.addDisposableListener(openBtn, dom.EventType.CLICK, () => {
 						this.ecosystemService.requestOpenSkill(c.skillName);
 					}));
 				}
@@ -659,7 +698,7 @@ export class HermesActivityViewPane extends ViewPane {
 			link.style.cursor = 'pointer';
 			link.style.color = 'var(--vscode-textLink-foreground, #3794ff)';
 			link.style.textDecoration = 'none';
-			this._register(dom.addDisposableListener(link, dom.EventType.CLICK, () => {
+			this._renderDisposables.add(dom.addDisposableListener(link, dom.EventType.CLICK, () => {
 				this.openWorkspaceFile(step.filePath!);
 			}));
 		} else {

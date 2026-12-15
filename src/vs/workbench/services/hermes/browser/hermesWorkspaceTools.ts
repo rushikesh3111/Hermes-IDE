@@ -195,6 +195,11 @@ export const HERMES_WORKSPACE_TOOLS: readonly IOpenAIToolDefinition[] = [
 export const HERMES_WORKSPACE_TOOL_SCHEMAS: readonly IHermesToolSchema[] = toHermesToolSchemas(HERMES_WORKSPACE_TOOLS);
 
 const WORKSPACE_TOOL_NAMES = new Set(HERMES_WORKSPACE_TOOLS.map(t => t.function.name));
+const READ_TOOL_NAMES = new Set(['list_dir', 'read_file', 'search_files']);
+
+/** The tools that only read the workspace, offered in Ask mode. */
+export const HERMES_WORKSPACE_READ_TOOLS: readonly IOpenAIToolDefinition[] = HERMES_WORKSPACE_TOOLS.filter(t => READ_TOOL_NAMES.has(t.function.name));
+export const HERMES_WORKSPACE_READ_TOOL_SCHEMAS: readonly IHermesToolSchema[] = toHermesToolSchemas(HERMES_WORKSPACE_READ_TOOLS);
 const WRITE_TOOL_NAMES = new Set(['create_file', 'append_file', 'edit_file', 'patch_file', 'delete_file', 'rename_file']);
 
 /**
@@ -696,6 +701,8 @@ export interface IHermesToolExecutionContext {
 	readonly activityService: IHermesActivityService;
 	readonly taskId: string;
 	readonly executionMode?: HermesExecutionMode;
+	/** Ask mode: only the tools that read the workspace may run (no file changes, no commands). */
+	readonly readToolsOnly?: boolean;
 	readonly requestApproval?: (req: IHermesToolApprovalRequest) => Promise<{ approved: boolean; feedback?: string }>;
 }
 
@@ -767,6 +774,9 @@ export async function executeWorkspaceTool(
 	}
 
 	const mode: HermesExecutionMode = reviewContext?.executionMode ?? 'review';
+	if (reviewContext?.readToolsOnly && !READ_TOOL_NAMES.has(toolName)) {
+		return errorResult(`Ask mode is active: "${toolName}" is not available. Only list_dir, read_file and search_files can be used. Answer the question, and tell the user to switch to Agent mode if files must be changed or commands run.`);
+	}
 	if (mode === 'readOnly' && WRITE_TOOL_NAMES.has(toolName)) {
 		return errorResult(`Read-Only Mode is active: "${toolName}" is blocked from modifying workspace files.`);
 	}
