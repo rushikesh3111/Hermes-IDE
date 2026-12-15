@@ -214,12 +214,26 @@ jobs:
         with:
           path: all-artifacts
 
+      # Release notes are generated only when the release is created: on a rebuild of an existing
+      # release they would be added to the notes again each time
+      - name: Check for an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: Hermes-IDE ${{ github.event.inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.existing.outputs.exists != 'true' }}
           files: |
             all-artifacts/**/*
 
